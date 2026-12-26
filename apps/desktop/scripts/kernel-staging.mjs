@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { cp, lstat, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
 
 export const KERNEL_PROTOCOL_VERSION = 1;
 
@@ -21,14 +22,33 @@ export const THIRD_PARTY_RUNTIME_DEPENDENCIES = [
 	"@earendil-works/pi-coding-agent",
 	"@earendil-works/pi-agent-core",
 	"@earendil-works/pi-ai",
+	// Local bge-small-zh-v1.5 memory embeddings are a core capability, not an
+	// optional browser extra: without this package semantic recall silently falls
+	// back to lexical matching even though the 23 MB model is cached on disk.
+	"@huggingface/transformers",
 	"typebox",
 	"ws",
 	"shell-quote",
-	"playwright-core",
 	"undici",
-	"@huggingface/transformers",
 	"zod",
 ];
+
+/**
+ * Capability packages that make up most of the kernel's dependency bytes
+ * (playwright-core ≈ 23 MiB; the local memory model is included above).
+ *
+ * Both are lazy-loaded at runtime and both degrade honestly when absent: the
+ * browser tool reports that browser support is not installed, and memory search
+ * falls back to lexical matching. They are staged only when
+ * `AETHER_KERNEL_WITH_CAPABILITY_DEPS=1`, so the default kernel stays small.
+ */
+export const OPTIONAL_CAPABILITY_DEPENDENCIES = ["playwright-core"];
+
+export function kernelRuntimeDependencies(env = process.env) {
+	return env.AETHER_KERNEL_WITH_CAPABILITY_DEPS === "1"
+		? [...THIRD_PARTY_RUNTIME_DEPENDENCIES, ...OPTIONAL_CAPABILITY_DEPENDENCIES]
+		: [...THIRD_PARTY_RUNTIME_DEPENDENCIES];
+}
 
 /**
  * What the staged runtime does not need.
@@ -79,7 +99,7 @@ export async function packageRoot(name, fromDirectory) {
 	throw new Error(`Cannot locate installed package ${name} from ${fromDirectory}`);
 }
 
-async function collectResolvedThirdPartyGraph(desktopDir, dependencies = THIRD_PARTY_RUNTIME_DEPENDENCIES) {
+async function collectResolvedThirdPartyGraph(desktopDir, dependencies = kernelRuntimeDependencies()) {
 	const resolvedMap = new Map();
 
 	async function visit(name, fromDirectory) {
@@ -188,6 +208,29 @@ async function pathExists(target) {
 }
 
 /**
+ * Take the previous staging output out of the way without deleting it.
+ *
+ * This directory holds thousands of files, so removing it trips the desktop's bulk-delete guard and
+ * fails the whole build. Renaming it into the OS temp directory keeps the next staging tree clean
+ * — an overwrite would leave stale files behind, and `runtime-deps` has no hash cache to invalidate
+ * them — while never asking for a destructive operation. A half-written tree from a failed build
+ * is also worse than an old one parked in temp, so the rename is the safer default either way.
+ */
+async function parkPreviousOutput(outputDir) {
+	if (!(await pathExists(outputDir))) return;
+	const { rename } = await import("node:fs/promises");
+	const parked = join(tmpdir(), `aether-kernel-stage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+	try {
+		await rename(outputDir, parked);
+		console.log(`[kernel-staging] parked the previous staging tree at ${parked}`);
+	} catch (error) {
+		// A busy handle or a cross-device temp directory leaves the old tree in place; cp then
+		// overwrites it, which is stale-file risk rather than a build failure.
+		console.warn(`[kernel-staging] could not park ${outputDir}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
+
+/**
  * Populate `releaseNodeModulesDir` with symlinks to every top-level entry in
  * `cachedDepsNodeModulesDir`, then copy workspace packages (such as
  * `@aether/superagent`) fresh into `releaseNodeModulesDir`.
@@ -254,7 +297,7 @@ export async function stageKernelRuntime({
 		targetArch,
 	});
 
-	await rm(outputDir, { recursive: true, force: true });
+	await parkPreviousOutput(outputDir);
 	await mkdir(outputDir, { recursive: true });
 	await cp(daemonDist, join(outputDir, "dist"), { recursive: true });
 

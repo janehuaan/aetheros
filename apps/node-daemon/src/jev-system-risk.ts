@@ -29,18 +29,29 @@ function targetPath(value: string, cwd: string, unlink = false): string {
 	}
 }
 
+/**
+ * A system risk plus whether it can destroy the disk/OS itself. The
+ * `catastrophicOnly` approval policy auto-allows the non-catastrophic class
+ * (account configuration) and still stops for disk, OS, or undeterminable targets.
+ */
+export type SystemRiskDetails = { reason: string; catastrophic: boolean };
+
 /** Paths whose mutation can change operating-system behavior or account authentication. */
-function systemPathRisk(path: string, output = false): string | undefined {
+function systemPathRiskDetails(path: string, output = false): SystemRiskDetails | undefined {
 	if (output && outputDevices.has(path)) return undefined;
 	const home = targetPath(homedir(), process.cwd());
-	if ([home, "/Users", "/home"].includes(path)) return "此操作会修改用户主目录或账户目录本身。";
-	if (path === resolve(path, "..") || systemRoots.some((root) => within(root, path))) return "此操作会修改系统目录或设备文件，可能破坏计算机系统。";
-	if (homeConfiguration.some((name) => within(resolve(home, name), path))) return "此操作会修改用户认证、登录启动或系统服务配置。";
+	if ([home, "/Users", "/home"].includes(path)) return { reason: "此操作会修改用户主目录或账户目录本身。", catastrophic: true };
+	if (path === resolve(path, "..") || systemRoots.some((root) => within(root, path))) return { reason: "此操作会修改系统目录或设备文件，可能破坏计算机系统。", catastrophic: true };
+	if (homeConfiguration.some((name) => within(resolve(home, name), path))) return { reason: "此操作会修改用户认证、登录启动或系统服务配置。", catastrophic: false };
 	return undefined;
 }
 
+export function systemFileWriteRiskDetails(value: string, cwd = process.cwd()): SystemRiskDetails | undefined {
+	return systemPathRiskDetails(targetPath(value, cwd), true);
+}
+
 export function systemFileWriteRisk(value: string, cwd = process.cwd()): string | undefined {
-	return systemPathRisk(targetPath(value, cwd), true);
+	return systemFileWriteRiskDetails(value, cwd)?.reason;
 }
 
 /** Explicit local file targets let project-only MCP mutations use the low-risk policy. */
@@ -94,20 +105,24 @@ function stripQuotedHereDocuments(command: string): string {
 }
 
 /** Inspect command words and mutation targets while leaving project-local operations to Pi. */
-export function systemCommandRisk(command: string, cwd = process.cwd(), depth = 0): string | undefined {
+export function systemCommandRiskDetails(command: string, cwd = process.cwd(), depth = 0): SystemRiskDetails | undefined {
 	cwd = targetPath(cwd, process.cwd());
-	if (depth > 5) return "嵌套命令超过可检查深度，无法确定是否会破坏系统。";
-	if (/\b(?:curl|wget)\b[^\n|]*\|\s*(?:\w+\s+)*\b(?:ba)?sh\b/i.test(stripQuotedHereDocuments(command))) return "此命令会把网络内容直接交给 Shell 执行，可能修改或损坏本机系统。";
+	// Anything we cannot fully evaluate is treated as catastrophic: refusing to
+	// guess is the only honest answer when a disk wipe could hide behind it.
+	if (depth > 5) return { reason: "嵌套命令超过可检查深度，无法确定是否会破坏系统。", catastrophic: true };
+	if (/\b(?:curl|wget)\b[^\n|]*\|\s*(?:\w+\s+)*\b(?:ba|z)?sh\b/i.test(stripQuotedHereDocuments(command))) return { reason: "此命令会把网络内容直接交给 Shell 执行，可能修改或损坏本机系统。", catastrophic: true };
+	if (/\b(?:base64|xxd|openssl\s+enc)\b[^\n|]*\|\s*(?:\w+\s+)*\b(?:ba|z)?sh\b/i.test(stripQuotedHereDocuments(command))) return { reason: "命令通过解码把隐藏脚本交给 Shell 执行，可能修改或损坏本机系统。", catastrophic: true };
+	if (/\b(?:eval|source|\.)\s+["']?\$\(\s*(?:curl|wget)\b/i.test(command) || /\b(?:ba|z)?sh\b\s*<\(\s*(?:curl|wget)\b/i.test(command) || /<\s*\(\s*(?:curl|wget)\b/i.test(command)) return { reason: "命令用命令替换/进程替换执行网络内容，可能修改或损坏本机系统。", catastrophic: true };
 	let tokens;
 	try { tokens = parse(stripQuotedHereDocuments(command).replace(/\r?\n/g, " ; "), (key) => `\0env:${key}\0`); }
-	catch { return "命令语法无法解析，无法确定删除或系统修改的目标。"; }
+	catch { return { reason: "命令语法无法解析，无法确定删除或系统修改的目标。", catastrophic: true }; }
 	const environment: Record<string, string | undefined> = { ...process.env, HOME: homedir(), PWD: cwd };
 	let directory = cwd;
 	let directoryKnown = true;
 	let words: string[] = [];
 	let redirect: string | undefined;
 	const expand = (word: string, env: typeof environment) => word.replace(/\0env:([A-Za-z_][A-Za-z0-9_]*)\0/g, (marker, name: string) => env[name] ?? marker);
-	const inspect = (): string | undefined => {
+	const inspect = (): SystemRiskDetails | undefined => {
 		const env = { ...environment };
 		let index = 0;
 		for (;;) {
@@ -133,27 +148,27 @@ export function systemCommandRisk(command: string, cwd = process.cwd(), depth = 
 		}
 		if (["sh", "bash", "zsh", "dash", "ksh"].includes(executable)) {
 			const script = args.findIndex((arg) => /^-[a-z]*c[a-z]*$/.test(arg));
-			if (script >= 0 && args[script + 1]) return systemCommandRisk(args[script + 1]!, directory, depth + 1);
+			if (script >= 0 && args[script + 1]) return systemCommandRiskDetails(args[script + 1]!, directory, depth + 1);
 		}
-		if (["shutdown", "reboot", "poweroff", "halt"].includes(executable)) return "此命令会关闭或重启计算机系统。";
-		if (executable === "diskutil" && args.some((arg) => /^(erase|zero|partition|destroy|deleteVolume|deleteContainer|resetFusion)/i.test(arg))) return "此命令会擦除磁盘、分区或卷，可能导致整盘数据丢失。";
-		if (executable === "diskpart" || executable === "format") return "此命令可格式化或重新分区磁盘。";
+		if (["shutdown", "reboot", "poweroff", "halt"].includes(executable)) return { reason: "此命令会关闭或重启计算机系统。", catastrophic: true };
+		if (executable === "diskutil" && args.some((arg) => /^(erase|zero|partition|destroy|deleteVolume|deleteContainer|resetFusion)/i.test(arg))) return { reason: "此命令会擦除磁盘、分区或卷，可能导致整盘数据丢失。", catastrophic: true };
+		if (executable === "diskpart" || executable === "format") return { reason: "此命令可格式化或重新分区磁盘。", catastrophic: true };
 		if (/^(mkfs(?:\..+)?|newfs(?:_.+)?|fdisk|sfdisk|parted)$/.test(executable) && !args.some((arg) => ["-l", "--list", "--dump"].includes(arg))) {
-			if (args.some((arg) => arg.startsWith("/dev/")) || args.length === 0) return "此命令会修改块设备、文件系统或分区表。";
+			if (args.some((arg) => arg.startsWith("/dev/")) || args.length === 0) return { reason: "此命令会修改块设备、文件系统或分区表。", catastrophic: true };
 		}
-		if (executable === "dd" && args.some((arg) => /^of=\/dev\//.test(arg) && !outputDevices.has(arg.slice(3)))) return "此命令会直接覆盖磁盘设备。";
+		if (executable === "dd" && args.some((arg) => /^of=\/dev\//.test(arg) && !outputDevices.has(arg.slice(3)))) return { reason: "此命令会直接覆盖磁盘设备。", catastrophic: true };
 		if (["rm", "rmdir", "unlink", "chmod", "chown", "chgrp", "truncate", "tee", "mv", "cp", "install"].includes(executable)) {
 			const operands = args.filter((arg) => arg && !arg.startsWith("-"));
 			const destinationOption = args.findIndex((arg) => arg === "-t" || arg === "--target-directory");
 			const destination = args.find((arg) => arg.startsWith("--target-directory="))?.slice("--target-directory=".length) ?? (destinationOption >= 0 ? args[destinationOption + 1] : operands.at(-1));
 			const targets = ["cp", "install"].includes(executable) ? destination ? [destination] : [] : operands;
 			for (const target of targets) {
-				if (!directoryKnown && !isAbsolute(target)) return "命令执行目录无法确定，修改目标可能位于项目外。";
-				if (target.includes("\0")) return "修改目标包含无法确定的变量，可能越出项目或影响系统。";
+				if (!directoryKnown && !isAbsolute(target)) return { reason: "命令执行目录无法确定，修改目标可能位于项目外。", catastrophic: true };
+				if (target.includes("\0")) return { reason: "修改目标包含无法确定的变量，可能越出项目或影响系统。", catastrophic: true };
 				const path = targetPath(target, directory, ["rm", "rmdir", "unlink", "mv"].includes(executable));
-				const reason = systemPathRisk(path, executable === "tee");
-				if (reason) return reason;
-				if (["rm", "rmdir", "unlink"].includes(executable) && !within(cwd, path)) return "删除目标位于项目外，可能破坏用户目录或其他程序的数据。";
+				const risk = systemPathRiskDetails(path, executable === "tee");
+				if (risk) return risk;
+				if (["rm", "rmdir", "unlink"].includes(executable) && !within(cwd, path)) return { reason: "删除目标位于项目外，可能破坏用户目录或其他程序的数据。", catastrophic: false };
 			}
 		}
 		return undefined;
@@ -165,9 +180,9 @@ export function systemCommandRisk(command: string, cwd = process.cwd(), depth = 
 			if (redirect) {
 				const target = expand(word, environment);
 				if ([">", ">>", ">|", "&>", "&>>", "<>"].includes(redirect) && !/^\d+$/.test(target)) {
-					if (!directoryKnown && !isAbsolute(target)) return "命令执行目录无法确定，写入目标可能影响系统配置。";
-					if (target.includes("\0")) return "写入目标包含无法确定的变量，可能影响系统配置。";
-					const risk = systemFileWriteRisk(target, directory);
+					if (!directoryKnown && !isAbsolute(target)) return { reason: "命令执行目录无法确定，写入目标可能影响系统配置。", catastrophic: true };
+					if (target.includes("\0")) return { reason: "写入目标包含无法确定的变量，可能影响系统配置。", catastrophic: true };
+					const risk = systemFileWriteRiskDetails(target, directory);
 					if (risk) return risk;
 				}
 				redirect = undefined;
@@ -180,4 +195,9 @@ export function systemCommandRisk(command: string, cwd = process.cwd(), depth = 
 		words = [];
 	}
 	return undefined;
+}
+
+/** Reason-only view kept for callers that just need a human-readable risk. */
+export function systemCommandRisk(command: string, cwd = process.cwd(), depth = 0): string | undefined {
+	return systemCommandRiskDetails(command, cwd, depth)?.reason;
 }

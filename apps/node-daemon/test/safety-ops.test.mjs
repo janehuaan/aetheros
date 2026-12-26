@@ -126,6 +126,22 @@ test("Pi worker RSS reservations bound aggregate isolated process trees and rele
 	assert.equal(safety.getSafetyStatus().workerMemoryBudget.reservedRssLimitBytes, 0);
 });
 
+test("interactive turns keep reserved worker slots when background work fills the pool", async () => {
+	// Interactive turns run in the worker now, so a six-lane swarm must not turn the user's next
+	// message into "memory budget is full". Two slots stay out of the shared pool for replies.
+	const safety = await import("../dist/safety-ops.js");
+	const background = [safety.reservePiWorkerTree(), safety.reservePiWorkerTree(), safety.reservePiWorkerTree()];
+	assert.ok(background.every((reservation) => reservation.ok), "the shared pool accepts three trees");
+	const blocked = safety.reservePiWorkerTree();
+	assert.equal(blocked.ok, false, "background work cannot borrow the reserved slots");
+	assert.match(blocked.reason, /3 active process trees/, "the background ceiling stays at the shared pool size");
+	const reply = safety.reservePiWorkerTree("interactive");
+	assert.equal(reply.ok, true, "a reply still gets a slot while a swarm fills the pool");
+	reply.release();
+	for (const reservation of background) reservation.release();
+	assert.equal(safety.getSafetyStatus().workerMemoryBudget.activeProcessTrees, 0);
+});
+
 test("gateway circuit degrades after three failures, cools down, then requires two successful recovery probes", async () => {
 	const safety = await import("../dist/safety-ops.js");
 	vi.useFakeTimers();

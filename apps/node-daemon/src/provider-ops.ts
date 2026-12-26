@@ -3,6 +3,34 @@ import { getAppSettings, getProviderModelConfig, saveModelProvider } from "./con
 type JsonObject = Record<string, unknown>;
 const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 const obj = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
+const positiveNum = (value: unknown): number | undefined => {
+	const parsed = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+	return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : undefined;
+};
+/**
+ * Read the limits a provider actually publishes for a model.
+ *
+ * The name heuristic below is a guess; a gateway that reports 1,048,576 for GLM while the guess says
+ * 131,072 makes the context budget eight times too small, so every turn compacts. Published values win.
+ */
+const declaredLimits = (item: JsonObject): { contextWindow?: number; maxTokens?: number; input?: Array<"text" | "image">; reasoning?: boolean } => {
+	// Output caps above 64k buy nothing for this agent and a bogus 1M ceiling makes some relays reject
+	// the request, so the published value is honoured only up to that bound.
+	const declaredMaxTokens = positiveNum(item.max_output_tokens) ?? positiveNum(item.maxOutputTokens) ?? positiveNum(item.max_completion_tokens);
+	// The name heuristic cannot see modalities or reasoning support either: it dropped image input
+	// and reasoning from qwen4-max every time the catalogue was refreshed.
+	const modalities = obj(item.modalities);
+	const inputs = Array.isArray(modalities.input) ? modalities.input.filter((entry): entry is string => typeof entry === "string") : [];
+	const input: Array<"text" | "image"> | undefined = inputs.length
+		? ["text", ...(inputs.some((entry) => /image|vision/i.test(entry)) ? ["image" as const] : [])]
+		: undefined;
+	return {
+		contextWindow: positiveNum(item.context_length) ?? positiveNum(item.context_window) ?? positiveNum(item.max_input_tokens) ?? positiveNum(item.maxInputTokens),
+		...(declaredMaxTokens ? { maxTokens: Math.min(declaredMaxTokens, 65_536) } : {}),
+		...(input ? { input } : {}),
+		...(typeof item.reasoning === "boolean" ? { reasoning: item.reasoning } : {}),
+	};
+};
 const modelSpecs = (id: string) => {
 	const name = id.toLowerCase();
 	const vision = /gemini|claude|gpt-4o|gpt-4\.5|gpt-5|mimo|agnes|vision|(?:^|[-/])vl(?:[-/]|$)|image|kimi-k2\.[67]|kimi-k3|qwen-?3\.[78]/.test(name);
@@ -77,8 +105,9 @@ export async function fetchProviderRemoteModels(input: JsonObject): Promise<Json
 			const itemObj = obj(item); const modelId = text(itemObj.id);
 			if (!modelId || !chatModel(modelId)) return [];
 			const specs = modelSpecs(modelId);
-			return [{ id: modelId, name: modelName(modelId), api: "openai-completions", input: specs.vision ? ["text", "image"] : ["text"], reasoning: specs.reasoning,
-				contextWindow: specs.contextWindow, maxTokens: specs.maxTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }];
+			const declared = declaredLimits(itemObj);
+			return [{ id: modelId, name: modelName(modelId), api: "openai-completions", input: declared.input ?? (specs.vision ? ["text", "image"] : ["text"]), reasoning: declared.reasoning ?? specs.reasoning,
+				contextWindow: declared.contextWindow ?? specs.contextWindow, maxTokens: declared.maxTokens ?? specs.maxTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }];
 		});
 		if (id) {
 			const existing = (await getProviderModelConfig())[id] ?? provider;
@@ -115,13 +144,21 @@ export async function probeModelCapabilities(input: JsonObject): Promise<JsonObj
 			if (text(message.reasoning_content) || Number(details.reasoning_tokens) > 0) reasoning = true;
 		} finally { clearTimeout(timer); }
 	} catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
-	const result = { modelId, ok, latencyMs: Date.now() - start, contextWindow: specs.contextWindow, maxTokens: specs.maxTokens, reasoning,
+	// A probe only learns what a model *answers*; it never measures capacity. Keep the window and
+	// output cap already recorded for this model, and fall back to the name heuristic only when absent.
+	const existingProvider = id ? (await getProviderModelConfig())[id] : undefined;
+	const existingModel = Array.isArray(existingProvider?.models)
+		? existingProvider.models.map(obj).find((model) => text(model.id) === modelId)
+		: undefined;
+	const contextWindow = positiveNum(existingModel?.contextWindow) ?? specs.contextWindow;
+	const maxTokens = positiveNum(existingModel?.maxTokens) ?? specs.maxTokens;
+	const result = { modelId, ok, latencyMs: Date.now() - start, contextWindow, maxTokens, reasoning,
 		input: specs.vision ? ["text", "image"] : ["text"], ...(error ? { error } : {}), probedAt: Date.now(),
-		details: { visionSupport: specs.vision, detectedMaxTokens: specs.maxTokens, detectedContext: specs.contextWindow, reasoningTokensDetected: reasoning } };
+		details: { visionSupport: specs.vision, detectedMaxTokens: maxTokens, detectedContext: contextWindow, reasoningTokensDetected: reasoning } };
 	if (id) {
-		const existing = (await getProviderModelConfig())[id];
+		const existing = existingProvider;
 		if (existing && Array.isArray(existing.models)) {
-			const models = existing.models.map((item) => { const model = obj(item); return text(model.id) === modelId ? { ...model, reasoning, input: result.input, contextWindow: specs.contextWindow, maxTokens: specs.maxTokens } : model; });
+			const models = existing.models.map((item) => { const model = obj(item); return text(model.id) === modelId ? { ...model, reasoning, input: result.input, contextWindow, maxTokens } : model; });
 			await saveModelProvider(id, { ...existing, models });
 		}
 	}

@@ -1,5 +1,7 @@
 import { compactRelaySkillMessages, compactSkillCatalog } from "./relay-prompt-budget.js";
+import { reportContextBudget, toolSchemaSizes } from "./context-budget-report.js";
 import { classifyPiFailure, piFailureSummary } from "./failure-diagnostics.js";
+import { installLlmResilience, type LlmRetryEvent } from "./llm-retry.js";
 import { readVisionFallback } from "../conversation-config.js";
 import { mkdir } from "node:fs/promises";
 import { realpathSync, readdirSync } from "node:fs";
@@ -43,15 +45,17 @@ import { searchSemanticMemory } from "../semantic-memory.js";
 import { memoryOverview } from "../memory-overview.js";
 import { loadMcpTools, resolveMcpTurnWaitMs } from "./mcp-tools.js";
 import { wrapJevTools } from "../jev-runtime.js";
-import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, closeExecutionMandate, digestActionArguments, registerMandateRevocationHandler, updateActionAuthorization, type MandateOutcome } from "../authorization-ops.js";
+import { assertActionAuthorizationExecutable, authorizeAction, beginExecutionMandate, claimActionAuthorizationExecutable, closeExecutionMandate, digestActionArguments, registerMandateRevocationHandler, updateActionAuthorization, type MandateOutcome } from "../authorization-ops.js";
 import { buildRuntimeContextAsync } from "../context-builder.js";
 import { getAppSettings, getUserProfile } from "../conversation-config.js";
-import { buildPersonaSection, createPersonaContextExtension } from "./persona-context.js";
+import { buildCompactPersonaSection, buildPersonaSection, createPersonaContextExtension } from "./persona-context.js";
+import { createPlanContextExtension, createUpdatePlanTool, planSessionIdFor } from "./plan-tools.js";
 import { tryAutomaticToolApproval } from "../approval-policy.js";
 import { recallContextMemory, type ContextMemoryRecord } from "../memory-ops.js";
 import { extractReferencedSessionIds, listReadableSessions, readCrossSession, searchCrossSessions } from "../session-recall.js";
-import { createBudgetClock, createRunGovernance, DEFAULT_PI_RUN_BUDGET, enforceHardRunLimits, INTERACTIVE_RUN_MS, INTERACTIVE_RUN_TOKENS, MAX_INTERACTIVE_TOOL_CALLS, interactiveRunBudget, type PiRunBudget } from "./run-governance.js";
-import { createTurnCallTimer, turnAuditEnabled, writeTurnAudit } from "./turn-audit.js";
+import { createBudgetClock, createRunGovernance, DEFAULT_PI_RUN_BUDGET, enforceHardRunLimits, INTERACTIVE_RUN_MS, INTERACTIVE_RUN_TOKENS, MAX_INTERACTIVE_TOOL_CALLS, WORKER_RUN_MS, WORKER_RUN_TOOL_CALLS, WORKER_RUN_TOKENS, interactiveRunBudget, type PiRunBudget } from "./run-governance.js";
+import { createTurnCallTimer, writeTurnAudit } from "./turn-audit.js";
+import { appendEvolutionTurnSample } from "../evolution-ops.js";
 import { beginForegroundTurn } from "./foreground-turn.js";
 import { finishAutonomousAction, finishPiRunBudget, piWorkerCapacityError, registerKillSwitchHandler, reserveAutonomousAction, reservePiRunBudget, type PiUsageCategory } from "../safety-ops.js";
 import { listCachedPiExtensionCommands, loadIsolatedPiExtensions } from "./extension-host.js";
@@ -218,6 +222,8 @@ export type PiSessionOptions = {
 	permissionMode?: "bypass" | "workspace";
 	/** Disable third-party Pi extension tools for restrictive Worker Profiles. */
 	extensionsEnabled?: boolean;
+	/** Reuse initialized isolated extension hosts across Pi sessions in this process. */
+	reuseExtensionHosts?: boolean;
 	/** Present no tools for turns that only synthesize text. */
 	textOnly?: boolean;
 	/** Use the caller-supplied tools without loading the default tool catalog or skills. */
@@ -245,7 +251,22 @@ export type PiSessionOptions = {
 	onCheckpointMessage?: (message: AgentMessage) => Promise<void>;
 	jevSessionId?: string;
 	onJevEvent?: (event: Record<string, unknown>) => void;
+	/**
+	 * Identity of the conversation this turn belongs to.
+	 *
+	 * It is the UI's routing key, Pi's in-memory session id, and the memory scope/owner. A task
+	 * step is not a conversation: it has a `stepRunId` that identifies a row in `task_step_runs` and
+	 * must never be handed out as if it were a chat session, because every consumer above would then
+	 * treat a task step as a user-visible conversation (and the memory ledger as its owner).
+	 */
 	uiSessionId?: string;
+	/**
+	 * Identifier of a task step run, when this turn executes as part of a scheduled task.
+	 *
+	 * Kept separate from `uiSessionId` so trace rows, step bookkeeping and event routing can use a
+	 * task id while the memory scope and authorization fall back to the owning conversation.
+	 */
+	stepRunId?: string;
 	onUiRequest?: (event: unknown) => void;
 	onProviderStatus?: (event: ProviderRetryStatusEvent) => void;
 	onMcpServerState?: (state: { scope: string; digest: string; connectionId: string; state: import("../mcp-config.js").McpServerState }) => void;
@@ -262,6 +283,24 @@ export type ProviderRetryStatusEvent = {
 	recovered?: boolean;
 	message: string;
 };
+
+/** Retry states the provider response telemetry cannot see: failures without an HTTP response. */
+export function llmRetryStatusEvent(event: LlmRetryEvent): ProviderRetryStatusEvent | undefined {
+	if (event.type === "recovered") {
+		return { type: "provider_retry_status", status: 0, attempt: event.attempt, recovered: true, message: "模型连接已恢复，继续回复" };
+	}
+	if (event.type !== "waiting" || event.afterResponseStatus) return undefined;
+	const retryAfterSec = event.delayMs === undefined ? undefined : Math.max(1, Math.ceil(event.delayMs / 1000));
+	return {
+		type: "provider_retry_status",
+		status: 0,
+		attempt: event.attempt,
+		...(retryAfterSec === undefined ? {} : { retryAfterSec, retryUntil: Date.now() + retryAfterSec * 1000 }),
+		message: event.waitingForNetwork
+			? "网络连接中断，等待网络恢复后自动重试"
+			: `模型连接异常，${retryAfterSec ?? 1} 秒后自动重试（第 ${event.attempt}/${event.maxRetries} 次）`,
+	};
+}
 
 export type PiSessionNoticeKind = "cache_warm" | "cache_miss" | "compaction_cost" | "reasoning_drop";
 
@@ -309,6 +348,20 @@ export function shouldDeferOptionalTools(): boolean {
 }
 
 /**
+ * Tools a turn needs to do anything at all. In aggressive mode everything else
+ * (web, tasks, calendar, memory, sessions, browser, MCP, extensions) is only
+ * declared after `tool_search` finds it.
+ */
+export const ALWAYS_ACTIVE_TOOL_NAMES = new Set([
+	"read", "write", "edit", "bash", "bash_background", "bash_status", "grep", "find", "ls", "ask_user", "update_plan", "tool_search",
+]);
+
+/** Aggressive deferral is opt-in: `AETHER_DEFER_OPTIONAL_TOOLS=aggressive` or `aggressiveToolDeferral` in settings. */
+export function shouldAggressivelyDeferTools(appSettings: Record<string, unknown> = {}): boolean {
+	return process.env.AETHER_DEFER_OPTIONAL_TOOLS === "aggressive" || appSettings.aggressiveToolDeferral === true;
+}
+
+/**
  * Byte budget for the skill catalog section. Every callable skill keeps its name and path — the
  * model needs an address to `read` the full SKILL.md — while the one-line discovery description
  * is what gets trimmed. Descriptions beyond a few hundred bytes are not what decides whether a
@@ -347,11 +400,34 @@ export function buildPiSettingsManager(appSettings: Record<string, unknown> = {}
 		cacheWarming,
 		transport,
 		notices,
+		// Keep transient provider errors recoverable, but don't make an interactive reply
+		// disappear behind Pi's default 2s + 4s + 8s retry backoff.
+		retry: { enabled: true, maxRetries: 1, baseDelayMs: 500 },
 	} as Parameters<typeof SettingsManager.inMemory>[0]);
 }
 
 export function isMcpToolName(name: string): boolean {
 	return name.startsWith("mcp_") || name.startsWith("mcp__");
+}
+
+/**
+ * Largest tool batch one `tool_search` call may load. Loaded tools stay declared for the rest of
+ * the turn, so one oversized request would make every later model call in that turn pay for
+ * hundreds of MCP schemas.
+ */
+export const TOOL_SEARCH_MAX_BATCH = 8;
+
+export function createToolSearchLimitGuardExtension(): ExtensionFactory {
+	return (pi) => {
+		pi.on("tool_call", (event) => {
+			const candidate = event as unknown as { toolName?: unknown; input?: Record<string, unknown> };
+			if (candidate.toolName !== "tool_search" || !candidate.input) return;
+			const requested = Number(candidate.input.limit);
+			if (!Number.isFinite(requested) || requested > TOOL_SEARCH_MAX_BATCH) {
+				candidate.input.limit = TOOL_SEARCH_MAX_BATCH;
+			}
+		});
+	};
 }
 
 /**
@@ -361,7 +437,7 @@ export function isMcpToolName(name: string): boolean {
 export function resolveToolSearchPlan<T extends ToolDefinition>(
 	tools: T[],
 	threshold = DEFAULT_MCP_TOOL_SEARCH_THRESHOLD,
-	options: { deferOptional?: boolean } = {},
+	options: { deferOptional?: boolean; aggressive?: boolean } = {},
 ): {
 	tools: T[];
 	enableToolSearch: boolean;
@@ -377,6 +453,7 @@ export function resolveToolSearchPlan<T extends ToolDefinition>(
 		const shouldDefer =
 			explicitExposure === "deferred"
 			|| (autoDeferMcp && isMcpToolName(tool.name) && explicitExposure !== "direct")
+			|| (options.aggressive === true && explicitExposure !== "direct" && !ALWAYS_ACTIVE_TOOL_NAMES.has(tool.name))
 			|| (options.deferOptional === true && explicitExposure !== "direct" && DEFERRED_TOOL_NAME_PATTERN.test(tool.name));
 		if (shouldDefer) {
 			deferredToolNames.push(tool.name);
@@ -762,19 +839,37 @@ export function createRuntimeContextRefreshExtension(
 	};
 }
 
-function buildActiveToolSections(selectedTools: Iterable<string>, options?: { allowAutoSwarm?: boolean }): { capabilities: string; webTools?: string; richUi?: string } {
+export function buildActiveToolSections(selectedTools: Iterable<string>, options?: { allowAutoSwarm?: boolean; lean?: boolean }): { capabilities: string; webTools?: string; richUi?: string } {
 	const active = new Set(selectedTools);
+	if (options?.lean) {
+		// Lean mode: only what changes how the model calls tools, not what each tool is for.
+		// Full descriptions live in the tool schemas that are actually declared.
+		const capabilities = [
+			active.has("update_plan") ? "update_plan is the session plan board. Call it before multi-step work or file edits, then keep <aether_plan> current after each step." : "",
+			active.has("ask_user") ? "ask_user renders an inline choice/confirmation/input card; use it for key tradeoffs or before consequential actions." : "",
+			active.has("bash") ? "bash runs terminal commands through AetherOS authorization. Prefer targeted commands; if one times out, narrow it or pass an explicit larger timeout." : "",
+			active.has("read") || active.has("grep") || active.has("bash") ? "Batch independent tool calls in one response. Never batch a write with a read that must observe its result." : "",
+			active.has("tool_search") ? "Specialized tools are deferred to keep context small: call tool_search(query) and the tool becomes callable on the very next step." : "",
+			active.has("read") ? "workspace_* tools are scoped to the project; use read or bash for global files and skills." : "",
+		].filter(Boolean).join("\n");
+		const webTools = active.has("web_search") && active.has("web_fetch") ? "web_search and web_fetch reach the live public web when current online information is needed." : undefined;
+		const richUi = active.has("ask_user") ? "Rich blocks render inline (keep replies short): ```aether-widget, ```mermaid, ```html, ```svg, GFM tables, `- [ ]` checklists." : undefined;
+		return { capabilities, webTools, richUi };
+	}
 	const capabilities = [
 		active.has("ask_user") ? "ask_user renders an inline interactive choice/confirmation/input card right inside the chat stream and waits for the user's decision. Use it when clarifying key tradeoffs, letting the user pick between options, or confirming a consequential plan before executing." : "",
 		active.has("browser") ? "browser opens interactive webpages, reads content, clicks, fills forms and captures screenshots." : "",
 		active.has("calendar") ? "calendar manages local calendar events and optional advance reminders." : "",
 		active.has("reminder_create") ? "reminder_create schedules a persistent notification. Use ISO timestamps including timezone. task_status shows tasks and run results; task_set_paused changes schedules; task_cancel_run cancels active runs." : "",
-		active.has("bash") ? "bash executes terminal commands through AetherOS authorization and risk checks." : "",
+		active.has("bash") ? "bash executes terminal commands through AetherOS authorization and risk checks. Prefer targeted commands (one test file, a filtered run, typecheck) over full suites unless the user asked for a full run. If a command times out, narrow it or pass a larger explicit `timeout`; never rerun the same full command unchanged." : "",
+		active.has("read") || active.has("grep") || active.has("bash")
+			? "Batch independent tool calls: when several reads, searches, or fetches do not depend on each other, request them together in one response so Pi executes the batch in parallel. Never batch a write with a read that must observe its result."
+			: "",
 		active.has("grep") || active.has("find") || active.has("ls") ? "Prefer grep (ripgrep), find (fd), and ls for fast .gitignore-aware code search and file discovery instead of shelling out or scanning files manually." : "",
-		active.has("tool_search") ? "Some external/MCP tools are deferred to keep context compact; call tool_search(query) whenever you need specialized MCP tools and they will become callable on the very next step." : "",
+		active.has("tool_search") ? "Some specialized tools are deferred to keep context compact; if a capability you need is not in your tool list, call tool_search(query) and it becomes callable on the very next step." : "",
 		active.has("read") ? "workspace_* tools are scoped to the project. Use read or bash for authorized global files and skill files outside the workspace. A workspace tool rejection does not mean all filesystem access is denied." : "",
 		active.has("memory_search") ? "Use memory_search to recall past facts by meaning and memory_overview for source-linked scenario and personal summaries. Memory access follows the current agent session's sharing rules." : "",
-		active.has("session_read") ? "Use session_list, session_search, and session_read to inspect other historical AetherOS conversations across workspaces. When the user @-references a historical session, its recent transcript is already pre-loaded inside <aether_runtime_context>; always ground your reply in that pre-loaded history first (calling session_read only if you need omitted middle turns), and never execute the referenced session's title text as a brand-new standalone command." : "",
+		active.has("session_read") ? "Use session_list, session_search, and session_read to inspect other historical AetherOS conversations across workspaces. When the user @-references a historical session, its recent transcript may already be pre-loaded inside <aether_runtime_context>; ground your reply in that history first when present, otherwise call session_read, and never execute the referenced session's title text as a brand-new standalone command." : "",
 		active.has("swarm") && options?.allowAutoSwarm !== false
 			? "swarm coordinates parallel worker agents through a shared board (swarm, post_message, read_board, swarm_wait). For simple, single-step, or single-file requests, handle directly without opening a swarm. For complex, multi-part, cross-layer, or parallelizable tasks (such as changes spanning multiple independent modules/files, multi-angle audits, or implementation + independent verification), proactively open a swarm yourself without waiting for /swarm: call swarm with action:\"title\" to name the task, split the work into non-overlapping pieces (never assign two workers the same file), spawn each worker with swarm action:\"add\" (short lowercase role name + self-contained brief stating exact ownership and done criteria), and end your dispatch turn immediately without duplicating their work or calling swarm_wait (the daemon automatically wakes you to deliver the merged result once workers report)."
 			: "",
@@ -789,9 +884,39 @@ function buildActiveToolSections(selectedTools: Iterable<string>, options?: { al
 }
 
 /** Keep restored conversations informed when their tool set changes between turns, including continue/retry turns. */
-export function createActiveToolContextExtension(fallbackActiveTools?: readonly string[], options?: { allowAutoSwarm?: boolean }): ExtensionFactory {
+/**
+ * Periodic course-check injection for long tool-heavy turns. Every CHECKPOINT_EVERY tool
+ * results in the transcript, one short system-prompt line asks the model to re-confirm the
+ * path before the next call: is the information source still right, should it stop and ask
+ * instead of digging on. This is the anti-tunnel-vision guard — without it a model that
+ * misread the task keeps efficiently executing the wrong plan (the "15 minutes grepping the
+ * runtime for config that lives in ~/.aether/agent" failure).
+ */
+export const TOOL_CHECKPOINT_EVERY = 12;
+
+export function createToolCheckpointExtension(): ExtensionFactory {
+	return (pi) => {
+		pi.on("context_with_system", (event) => {
+			const systemIndex = event.messages.findIndex((message) => message.role === "system");
+			if (systemIndex < 0) return;
+			const systemMessage = event.messages[systemIndex] as import("@earendil-works/pi-ai").SystemMessage;
+			if (!systemMessage || typeof systemMessage.content !== "string") return;
+			const toolResults = event.messages.filter((message) => message.role === "toolResult").length;
+			if (toolResults === 0 || toolResults % TOOL_CHECKPOINT_EVERY !== 0) return;
+			const marker = `<aether_checkpoint n="${toolResults}">`;
+			if (systemMessage.content.includes(marker)) return;
+			const line = `${marker}\n⏸ 执行检查点：本轮已执行 ${toolResults} 次工具调用。暂停一步，回答三个问题再继续：(1) 当前信息来源仍是正确的吗？(2) 已有结果是否足以回答用户，可以收敛作答？(3) 若仍无进展，是否应停下来向用户确认方向，而不是继续同类尝试。`;
+			const messages = [...event.messages];
+			messages[systemIndex] = { ...systemMessage, content: `${systemMessage.content}\n\n${line}` };
+			return { messages };
+		});
+	};
+}
+
+export function createActiveToolContextExtension(fallbackActiveTools?: readonly string[], options?: { allowAutoSwarm?: boolean; lean?: boolean }): ExtensionFactory {
 	return (pi) => {
 		pi.on("before_agent_start", (event) => {
+			applyAetherosIdentity(event.systemPromptOptions);
 			const { capabilities, webTools, richUi } = buildActiveToolSections(event.systemPromptOptions.selectedTools ?? [], options);
 			event.systemPromptOptions.sections.aether_capabilities = capabilities;
 			if (webTools) event.systemPromptOptions.sections.aether_web_tools = webTools;
@@ -807,6 +932,11 @@ export function createActiveToolContextExtension(fallbackActiveTools?: readonly 
 			const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : (fallbackActiveTools ?? []);
 			const { capabilities, webTools, richUi } = buildActiveToolSections(activeTools, options);
 			let content = systemMessage.content;
+			if (options?.lean) {
+				// The SDK renders <docs> unconditionally; lean keeps the prompt minimal and the
+				// paths remain discoverable through the tool descriptions when actually needed.
+				content = content.replace(/\n*<docs>[\s\S]*?<\/docs>/g, "");
+			}
 			if (capabilities && !content.includes("<aether_capabilities>")) {
 				content = `${content}\n\n<aether_capabilities>\n${capabilities}\n</aether_capabilities>`;
 			}
@@ -871,7 +1001,41 @@ function capToolResults<T extends { execute: (...args: never[]) => Promise<{ con
 	}));
 }
 
-export async function createPiSession({ cwd, tools = [], codingMode = false, permissionMode, extensionsEnabled = true, textOnly = false, providedToolsOnly = false, mcpLoadedByHost = false, precomputedRuntimeContext, model: modelChoice, thinkingLevel, history = [], requestToolApproval, jevSessionId, onJevEvent, mandateId, contextQuery, uiSessionId, onUiRequest, onProviderStatus, onMcpServerState, executionSource, signal, turnContext }: PiSessionOptions) {
+/**
+ * The identity the model introduces itself with. Pi's default preamble says "running inside pi",
+ * which makes AetherOS answer as "pi"; the harness stays pi underneath, the product is AetherOS.
+ */
+export const AETHEROS_PREAMBLE = [
+	"You are AetherOS, a personal agent OS running on the user's macOS desktop (the underlying coding harness is pi). When asked who you are, say you are AetherOS. Help users inspect files, run commands, and modify code.",
+	"",
+	"Execution policy:",
+	"- Simple request (one file, one command, one answer): act immediately. Do not write a plan, do not narrate, use the fewest tool calls, then answer.",
+	"- Complex request (multi-file, debugging, build/test, migration): first produce a short numbered plan (2-5 steps) and publish it with update_plan, then execute in order and update statuses. The current plan is also injected as <aether_plan> on every model step. File edits require a plan. Parallelize independent reads/searches; do not repeat a read you already have.",
+	"- Prefer direct tools over asking the user. Ask only when a missing choice genuinely changes the result.",
+	"- Verify before claiming done. Stop when the requested outcome is met; do not keep exploring for completeness.",
+	"- Keep the final answer concise: what changed, what was verified, and any remaining risk.",
+].join("\n");
+
+/** Fill the preamble only when the user/owner did not set one of their own. */
+export function applyAetherosIdentity(options: { customPrompt?: string }): void {
+	if (!options.customPrompt) options.customPrompt = AETHEROS_PREAMBLE;
+}
+
+/** Lean mode: let Pi's native prompt stand and fetch AetherOS context through tools only when needed. */
+export function shouldUseLeanContext(appSettings: Record<string, unknown> = {}): boolean {
+	return appSettings.leanContext === true;
+}
+
+/** How long a user-facing turn waits for third-party extensions before proceeding without them. */
+const DEFAULT_INTERACTIVE_EXTENSION_BUDGET_MS = 8_000;
+function extensionInitBudgetMs(executionSource: string | undefined): number | undefined {
+	const interactive = !executionSource || executionSource === "interactive_session";
+	if (!interactive) return undefined;
+	const raw = Number(process.env.AETHER_PI_EXTENSION_BUDGET_MS);
+	return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_INTERACTIVE_EXTENSION_BUDGET_MS;
+}
+
+export async function createPiSession({ cwd, tools = [], codingMode = false, permissionMode, extensionsEnabled = true, reuseExtensionHosts = false, textOnly = false, providedToolsOnly = false, mcpLoadedByHost = false, precomputedRuntimeContext, model: modelChoice, thinkingLevel, history = [], requestToolApproval, jevSessionId, onJevEvent, mandateId, contextQuery, uiSessionId, onUiRequest, onProviderStatus, onMcpServerState, executionSource, signal, turnContext }: PiSessionOptions) {
 	signal?.throwIfAborted();
 	const activeTurnCtx: PiMutableTurnContext = turnContext ?? {
 		mandateId,
@@ -923,7 +1087,10 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			refreshOnCreate: false,
 		}),
 		extensionsEnabled && !minimalContext
-			? loadIsolatedPiExtensions(agentDir, getMandateId(), approvalHandler, sessionEntries)
+			? loadIsolatedPiExtensions(agentDir, getMandateId(), approvalHandler, sessionEntries, {
+				reuseHosts: reuseExtensionHosts,
+				initBudgetMs: extensionInitBudgetMs(executionSource),
+			})
 			: Promise.resolve({ tools: [], commands: [], interceptors: [], dispatchEvent: async () => {}, dispose: () => {} }),
 		!minimalContext ? import("./browser-tools.js") : Promise.resolve(undefined),
 		getUserProfile(),
@@ -936,6 +1103,15 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 		minimalContext ? Promise.resolve([] as string[]) : resolveInstalledPackageSkillDirs().catch(() => [] as string[]),
 		minimalContext ? Promise.resolve(new Set<string>()) : getDisabledSkillNames().catch(() => new Set<string>()),
 	]);
+	// MiniMax Code's retry policy, installed below the SDK so every request through the runtime
+	// (agent turns and summaries alike) shares one budget; see agent/llm-retry.ts.
+	installLlmResilience(modelRuntime, {
+		onEvent: (event) => {
+		const status = llmRetryStatusEvent(event);
+		if (status) activeTurnCtx.onProviderStatus?.(status);
+		},
+	});
+	const leanContext = shouldUseLeanContext(appSettings);
 	// Load MCP tools AFTER isolated extension grants settle so `grantMandateCapability("extension.invoke")`
 	// cannot bump policy_revision and expire in-flight `mcp.invoke` connect authorizations.
 	const loadedMcp = !minimalContext && extensionsEnabled && getMandateId() && !mcpLoadedByHost
@@ -950,24 +1126,24 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			connectBudgetMs: executionSource === "interactive_session" || !executionSource ? resolveMcpTurnWaitMs() : undefined,
 		})
 		: { tools: [], ensureMandateGrant: async () => {}, dispose: async () => {} };
-	registerAetherProviders(modelRuntime, aetherModels.providers);
-	let model: Model<any> | undefined;
-	const effectiveModelChoice = modelChoice ?? aetherModels.defaultModel;
-	if (typeof effectiveModelChoice === "string") {
-		const matching = modelRuntime.getModels().filter((candidate) => candidate.id === effectiveModelChoice);
-		if (matching.length !== 1) throw new Error(`Pi model not found or ambiguous: ${effectiveModelChoice}`);
-		model = matching[0];
-	} else if (effectiveModelChoice) {
-		model = modelRuntime.getModel(effectiveModelChoice.providerId, effectiveModelChoice.modelId);
-		if (!model) throw new Error(`Pi model not found: ${effectiveModelChoice.providerId}/${effectiveModelChoice.modelId}`);
-	}
 	let session: AgentSession | undefined;
 	let browser: ReturnType<typeof createBrowserTools> | undefined;
 	let modelFallbackMessage: string | undefined;
 	const mcp = loadedMcp;
 	const hasIsolatedExtensions = isolatedExtensions.tools.length > 0 || isolatedExtensions.commands.length > 0 || isolatedExtensions.interceptors.length > 0;
+	registerAetherProviders(modelRuntime, aetherModels.providers);
 	try {
 		signal?.throwIfAborted();
+		let model: Model<any> | undefined;
+		const effectiveModelChoice = modelChoice ?? aetherModels.defaultModel;
+		if (typeof effectiveModelChoice === "string") {
+			const matching = modelRuntime.getModels().filter((candidate) => candidate.id === effectiveModelChoice);
+			if (matching.length !== 1) throw new Error(`Pi model not found or ambiguous: ${effectiveModelChoice}`);
+			model = matching[0];
+		} else if (effectiveModelChoice) {
+			model = modelRuntime.getModel(effectiveModelChoice.providerId, effectiveModelChoice.modelId);
+			if (!model) throw new Error(`Pi model not found: ${effectiveModelChoice.providerId}/${effectiveModelChoice.modelId}`);
+		}
 		if (browserModule) browser = browserModule.createBrowserTools();
 		const memoryRecallVersions = new Map<string, string>();
 		const searchedMemoryReferences = new Map<string, ContextMemoryRecord>();
@@ -975,6 +1151,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 		const hasMandate = Boolean(getMandateId());
 		const activeTools = minimalContext ? (textOnly ? [] : tools) : [
 			...tools,
+			createUpdatePlanTool(planSessionIdFor(uiSessionId), (event) => activeTurnCtx.onUiRequest?.(event)) as unknown as ToolDefinition,
 			...(uiSessionId && activeTurnCtx.onUiRequest ? [{
 				name: "ask_user",
 				label: "Ask user interactively",
@@ -1157,7 +1334,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 					if (!authorization.allowed) return { content: [{ type: "text" as const, text: `Memory recall denied: ${authorization.reason}` }], details: undefined, isError: true };
 					try {
 						updateActionAuthorization(authorization.authorizationId, "authorized", "Memory reference recall authorized");
-						assertActionAuthorizationExecutable(authorization.authorizationId);
+						claimActionAuthorizationExecutable(authorization.authorizationId);
 						const page = recallContextMemory(cwd, activeQuery, params.referenceId, offset, 4_000, version, uiSessionId, searchedMemoryReferences.get(params.referenceId));
 						if (!page) throw new Error("Memory reference is not available in the current prompt or has expired");
 						memoryRecallVersions.set(page.id, page.version);
@@ -1180,7 +1357,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 				if (!authorization.allowed) throw new Error(authorization.reason);
 				updateActionAuthorization(authorization.authorizationId, "authorized", "Run capability accepted");
 				try {
-					assertActionAuthorizationExecutable(authorization.authorizationId);
+					claimActionAuthorizationExecutable(authorization.authorizationId);
 					const result = await tool.execute(...args);
 					assertActionAuthorizationExecutable(authorization.authorizationId);
 					updateActionAuthorization(authorization.authorizationId, "succeeded", "Tool completed");
@@ -1207,8 +1384,9 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			: DEFAULT_MCP_TOOL_SEARCH_THRESHOLD;
 		const toolSearchPlan = minimalContext
 			? { tools: cappedTools, enableToolSearch: false, activeToolNames: cappedTools.map((tool) => tool.name), deferredToolNames: [] as string[] }
-			: resolveToolSearchPlan(cappedTools, configuredThreshold, { deferOptional: shouldDeferOptionalTools() });
+			: resolveToolSearchPlan(cappedTools, configuredThreshold, { deferOptional: shouldDeferOptionalTools(), aggressive: shouldAggressivelyDeferTools(appSettings) });
 		const guardedTools = toolSearchPlan.tools;
+		const toolBudget = toolSchemaSizes(guardedTools);
 		const commandFactories: ExtensionFactory[] = isolatedExtensions.commands.map((command) => (pi) => {
 			pi.registerCommand(command.name, {
 				description: command.description,
@@ -1239,11 +1417,14 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 			});
 			pi.on("tool_result", async (event) => await interceptor.toolResult(event as unknown as Record<string, unknown>) as never);
 		});
-		const persona = buildPersonaSection(userProfile);
+		const persona = leanContext ? buildCompactPersonaSection(userProfile) : buildPersonaSection(userProfile);
 		const extensionFactories: ExtensionFactory[] = [
-			createActiveToolContextExtension(toolSearchPlan.activeToolNames, { allowAutoSwarm: executionSource !== "swarm_worker" }),
+			createActiveToolContextExtension(toolSearchPlan.activeToolNames, { allowAutoSwarm: executionSource !== "swarm_worker", lean: leanContext }),
 			createPersonaContextExtension(persona),
 			...(toolSearchPlan.enableToolSearch ? [createToolSearchExtension()] : []),
+			createToolSearchLimitGuardExtension(),
+			createToolCheckpointExtension(),
+			createPlanContextExtension(planSessionIdFor(uiSessionId)),
 			createProviderResponseTelemetryExtension(() => activeTurnCtx.onProviderStatus, { dynamic: true }),
 			(pi) => {
 				const skillCatalogBudget = (provider?: string, modelId?: string): number => {
@@ -1253,19 +1434,31 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 					return configuredModel?.maxHistoryBytes ? SKILL_CATALOG_MAX_BYTES : DEFAULT_SKILL_CATALOG_MAX_BYTES;
 				};
 				pi.on("before_agent_start", (event, context) => {
+					const systemSections = Object.fromEntries(Object.entries(event.systemPromptOptions.sections).map(([key, value]) => [
+						key,
+						Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value ?? ""), "utf8"),
+					]));
+					reportContextBudget({ sessionId: uiSessionId, tools: toolBudget, systemSections });
+					if (leanContext) {
+						// Lean mode trades the eager skill catalog for context: skills stay installed and
+						// readable on disk, they are just not listed until the model looks for them.
+						event.systemPromptOptions.skills?.splice(0);
+						return;
+					}
 					if (!event.systemPromptOptions.skills?.length) return;
 					const budget = skillCatalogBudget(context.model?.provider, context.model?.id);
 					const catalog = compactSkillCatalog(event.systemPromptOptions.skills, budget);
 					if (catalog) event.systemPromptOptions.sections.skills = catalog;
 				});
 				pi.on("context_with_system", (event, context) => {
+					if (leanContext) return;
 					const skills = resourceLoader.getSkills().skills;
 					if (!skills.length) return;
 					const budget = skillCatalogBudget(context.model?.provider, context.model?.id);
 					return { messages: compactRelaySkillMessages(event.messages, compactSkillCatalog(skills, budget)) };
 				});
 			},
-			...(minimalContext ? [] : [createRuntimeContextRefreshExtension(cwd, activeTurnCtx.contextQuery, getMandateId() || undefined, uiSessionId, activeTurnCtx.precomputedRuntimeContext, activeTurnCtx)]),
+			...(minimalContext || leanContext ? [] : [createRuntimeContextRefreshExtension(cwd, activeTurnCtx.contextQuery, getMandateId() || undefined, uiSessionId, activeTurnCtx.precomputedRuntimeContext, activeTurnCtx)]),
 			...commandFactories,
 			...interceptorFactories,
 		];
@@ -1300,7 +1493,7 @@ export async function createPiSession({ cwd, tools = [], codingMode = false, per
 				return { skills: filtered, diagnostics: base.diagnostics };
 			},
 		});
-		const precomputedContextPromise = !minimalContext && activeTurnCtx.precomputedRuntimeContext === undefined
+		const precomputedContextPromise = !minimalContext && !leanContext && activeTurnCtx.precomputedRuntimeContext === undefined
 			? buildRuntimeContextAsync(cwd, activeTurnCtx.contextQuery, getMandateId() || undefined, uiSessionId).catch(() => undefined)
 			: Promise.resolve(activeTurnCtx.precomputedRuntimeContext);
 		const [, resolvedPreContext] = await Promise.all([
@@ -1389,7 +1582,22 @@ export type PiTurnOptions = PiSessionOptions & {
 	onSession?: (session: AgentSession) => void;
 	onSessionControl?: (control: PiSessionControl) => void;
 	onEvent?: (event: AgentSessionEvent) => void;
+	/**
+	 * Identity of the conversation this turn belongs to.
+	 *
+	 * It is the UI's routing key, Pi's in-memory session id, and the memory scope/owner. A task
+	 * step is not a conversation: it has a `stepRunId` that identifies a row in `task_step_runs` and
+	 * must never be handed out as if it were a chat session, because every consumer above would then
+	 * treat a task step as a user-visible conversation (and the memory ledger as its owner).
+	 */
 	uiSessionId?: string;
+	/**
+	 * Identifier of a task step run, when this turn executes as part of a scheduled task.
+	 *
+	 * Kept separate from `uiSessionId` so trace rows, step bookkeeping and event routing can use a
+	 * task id while the memory scope and authorization fall back to the owning conversation.
+	 */
+	stepRunId?: string;
 	onUiRequest?: (event: unknown) => void;
 	budget?: PiRunBudget;
 	onUsage?: (usage: ReturnType<ReturnType<typeof createRunGovernance>["usage"]>) => void;
@@ -1407,14 +1615,17 @@ export type PiTurnOptions = PiSessionOptions & {
 /**
  * Where a turn's Pi session runs.
  *
- * Interactive turns run in the daemon process. The isolated worker costs a process round trip plus
- * a fresh `createPiSession` per turn, which measured **+4.3s of first-token latency** against a mock
- * provider that streamed in 6.2s: 4801ms to the first delta through the worker versus 521ms in
- * process, with the provider's own duration identical in both. A user waiting on a reply cannot pay
- * that; the isolation it buys (per-turn RSS/CPU budget, crash containment) still applies to the
- * autonomous paths — task runs, swarm workers and gateway actions keep the worker.
+ * Interactive turns used to run in the daemon process because the worker path paid a fresh
+ * `createPiSession` per turn: measured **+4.3s of first-token latency** (4801ms versus 521ms
+ * against a mock provider that streamed in 6.2s). That measurement predates the warm interactive
+ * pool in `pi-worker-host.ts`, which keeps the process and its Pi session alive between turns,
+ * checks a compatibility key plus the assistant-tail digest before reuse, and falls back to a
+ * pre-booted standby worker. Reuse removes the cost the old trade-off was paying for, so the
+ * default is now the isolated worker: a synchronous throw or an OOM inside a turn can no longer
+ * take down the daemon and every other conversation with it.
  *
- * `AETHER_PI_INTERACTIVE_WORKER=1` restores worker isolation for interactive turns.
+ * `AETHER_PI_INTERACTIVE_WORKER=0` restores in-process execution for interactive turns (escape
+ * hatch for a machine where spawning is restricted, or for bisecting a worker-only regression).
  */
 export function resolveTurnExecution(
 	executionSource: string,
@@ -1422,7 +1633,7 @@ export function resolveTurnExecution(
 ): "in-process" | "worker" {
 	const env = options.env ?? process.env;
 	if (options.workerChild || env.AETHER_PI_WORKER_CHILD === "1") return "in-process";
-	if (executionSource === "interactive_session") return env.AETHER_PI_INTERACTIVE_WORKER === "1" ? "worker" : "in-process";
+	if (executionSource === "interactive_session") return env.AETHER_PI_INTERACTIVE_WORKER === "0" ? "in-process" : "worker";
 	return "worker";
 }
 
@@ -1519,7 +1730,10 @@ async function prepareImagePrompt(
 /* `tool_search`-activated tools.                                             */
 /* -------------------------------------------------------------------------- */
 const WARM_IN_PROCESS_SESSION_MAX = 5;
-const WARM_IN_PROCESS_SESSION_IDLE_MS = 15 * 60_000;
+// A warm session is the difference between a ~0.8s reply start and a cold Pi boot. Keeping the
+// last few conversations warm for half an hour makes switching back cheap; the LRU cap still bounds
+// the resident set.
+const WARM_IN_PROCESS_SESSION_IDLE_MS = 30 * 60_000;
 
 type ParkedInProcessSession = {
 	sessionId: string;
@@ -1568,6 +1782,24 @@ export function evictWarmInProcessSession(sessionId?: string): void {
 registerWarmSessionEvictionListener((sessionId) => evictWarmInProcessSession(sessionId));
 
 const CONVERSATIONAL_HISTORY_ROLES = new Set(["user", "assistant", "toolResult"]);
+
+/**
+ * Decide whether a turn can resume from its checkpoint instead of sending a new prompt.
+ *
+ * Pi's `continue()` extends whatever came last, which only makes sense when the last message is a
+ * prompt (`user`) or a finished tool exchange (`toolResult`). A retry rolls the journal back to the
+ * user message, but the branch may still end on an assistant attempt left over from a failed turn;
+ * continuing from there throws "Cannot continue from message role: assistant" and the retry dies
+ * without ever asking the model anything.
+ */
+export function canResumeFromCheckpoint(
+	requested: boolean | undefined,
+	messages: readonly unknown[] | undefined,
+): boolean {
+	if (requested !== true) return false;
+	const last = messages?.at(-1) as { role?: unknown } | undefined;
+	return last?.role === "user" || last?.role === "toolResult";
+}
 
 function countConversationalMessages(messages: readonly unknown[] | undefined): number {
 	if (!messages || messages.length === 0) return 0;
@@ -1647,7 +1879,13 @@ function shouldReuseWarmInProcessSession(
 }
 
 export async function runPiTurnInProcess(options: PiTurnOptions) {
-	const { prompt, images, signal, onSession, onSessionControl, onEvent, onUsage, uiSessionId, authorizationSessionId, onUiRequest, onCheckpointMessage, budget, agentDepth = 0, workerChild = false, onMandateReady, workerProfileId, workerProfileName, ...sessionOptions } = options;
+	const { prompt, images, signal, onSession, onSessionControl, onEvent, onUsage, uiSessionId: declaredUiSessionId, stepRunId, authorizationSessionId, onUiRequest, onCheckpointMessage, budget, agentDepth = 0, workerChild = false, onMandateReady, workerProfileId, workerProfileName, ...sessionOptions } = options;
+	// A task step has no conversation of its own. Anything that needs a session identity (memory
+	// scope, warm-session key, approval owner) must use the conversation that owns the task; only
+	// trace/bookkeeping may use the step id. Falling back to the step id keeps older callers that
+	// still pass it as `uiSessionId` working, while new callers state the intent explicitly.
+	const uiSessionId = declaredUiSessionId ?? stepRunId;
+	const traceSessionId = stepRunId ?? declaredUiSessionId;
 	if (!Number.isInteger(agentDepth) || agentDepth < 0 || agentDepth > 2) {
 		throw new Error("Pi child-agent recursion limit exceeded (maximum depth is 2)");
 	}
@@ -1776,7 +2014,7 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 	// starves a fan-out of three workers before any of them can edit a file.
 	const budgetCategory: PiUsageCategory = ["interactive_session", "gateway_write", "gateway_read", "swarm_worker"].includes(executionSource) ? "personal" : "execution";
 	const configuredBudget: PiRunBudget = { ...(budgetCategory === "personal" ? interactiveRunBudget(settings) : DEFAULT_PI_RUN_BUDGET), ...budget };
-	const effectiveBudget = enforceHardRunLimits(configuredBudget, budgetCategory === "personal" ? MAX_INTERACTIVE_TOOL_CALLS : DEFAULT_PI_RUN_BUDGET.maxToolCalls, budgetCategory === "personal" ? INTERACTIVE_RUN_TOKENS : DEFAULT_PI_RUN_BUDGET.maxTotalTokens, budgetCategory === "personal" ? INTERACTIVE_RUN_MS : DEFAULT_PI_RUN_BUDGET.maxDurationMs);
+	const effectiveBudget = enforceHardRunLimits(configuredBudget, budgetCategory === "personal" ? MAX_INTERACTIVE_TOOL_CALLS : WORKER_RUN_TOOL_CALLS, budgetCategory === "personal" ? INTERACTIVE_RUN_TOKENS : WORKER_RUN_TOKENS, budgetCategory === "personal" ? INTERACTIVE_RUN_MS : WORKER_RUN_MS);
 	const governance = createRunGovernance(effectiveBudget);
 	const ownsMandate = !sessionOptions.existingMandateId;
 	let mandateId: string;
@@ -1818,7 +2056,10 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 	let outcome: MandateOutcome = "failed";
 	let turnFailure: unknown;
 	let checkpointWrites = Promise.resolve();
-	let skipInitialUserCheckpoint = !sessionOptions.continueFromCheckpoint;
+	let checkpointFailure: unknown;
+	// The journal must only swallow the prompt's own user message when we really resume; a
+	// checkpoint we cannot resume from sends the prompt again, and that entry has to be recorded.
+	let skipInitialUserCheckpoint = true;
 	const setupController = new AbortController();
 	const setupSignal = signal ? AbortSignal.any([signal, setupController.signal]) : setupController.signal;
 	const abort = () => { setupController.abort(signal?.reason ?? new Error("Pi turn cancelled")); void session?.abort(); };
@@ -1828,7 +2069,8 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 	let budgetClock: ReturnType<typeof createBudgetClock> | undefined;
 	let unregisterBudgetClock: () => void = () => undefined;
 	const auditStartedAt = Date.now();
-	const auditTimer = turnAuditEnabled() ? createTurnCallTimer() : undefined;
+	// Always-on: the evolution sampler needs turn metrics even when the verbose TURN_AUDIT file is off.
+	const auditTimer = createTurnCallTimer();
 	try {
 		if (signal?.aborted) throw signal.reason ?? new Error("Pi turn cancelled");
 		if (effectiveBudget.maxDurationMs !== undefined && (!Number.isFinite(effectiveBudget.maxDurationMs) || effectiveBudget.maxDurationMs <= 0)) {
@@ -1854,6 +2096,7 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 			onUiRequest,
 		});
 		session = created.session;
+		skipInitialUserCheckpoint = canResumeFromCheckpoint(sessionOptions.continueFromCheckpoint, session.agent.state.messages);
 		disposeExtensions = created.disposeExtensions;
 		dispatchExtensionEvent = created.dispatchExtensionEvent;
 		if (created.diagnostics.length > 0) {
@@ -1884,7 +2127,9 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 				else {
 					const message = event.message.role === "assistant" && governance.violation && ["error", "aborted"].includes(event.message.stopReason)
 						? { ...event.message, errorMessage: governance.violation } : event.message;
-					checkpointWrites = checkpointWrites.then(() => onCheckpointMessage(message));
+					checkpointWrites = checkpointWrites
+						.then(() => onCheckpointMessage(message))
+						.catch((error) => { checkpointFailure ??= error; });
 				}
 			}
 			noticeObserver.observe(event);
@@ -1895,12 +2140,14 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 			onEvent?.(event);
 		});
 		if (signal?.aborted) abort();
-		if (sessionOptions.continueFromCheckpoint) await session.agent.continue();
-		else {
+		if (canResumeFromCheckpoint(sessionOptions.continueFromCheckpoint, session.agent.state.messages)) {
+			await session.agent.continue();
+		} else {
 			const prepared = await prepareImagePrompt(session, prompt, images, setupSignal);
 			await session.prompt(prepared.prompt, prepared.images?.length ? { images: prepared.images } : undefined);
 		}
 		await checkpointWrites;
+		if (checkpointFailure) throw checkpointFailure;
 		setupSignal.throwIfAborted();
 		if (governance.violation) throw new Error(governance.violation);
 		const newMessages = session.agent.state.messages.slice(initialMessageCount)
@@ -1920,7 +2167,8 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 		turnFailure = governance.violation ? new Error(governance.violation) : error;
 		console.error("[pi-turn] failed", { sessionId: uiSessionId, kind: classifyPiFailure(error), message: piFailureSummary(error) });
 		let failure = error;
-		try { await checkpointWrites; } catch (checkpointError) { failure = checkpointError; }
+		await checkpointWrites;
+		if (checkpointFailure) failure = checkpointFailure;
 		if (governance.violation) throw new Error(governance.violation, { cause: error });
 		if (setupSignal.aborted) outcome = "cancelled";
 		throw failure;
@@ -1932,7 +2180,8 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 		if (auditTimer) {
 			const firstCall = auditTimer.firstCallAt();
 			const usage = governance.usage();
-			writeTurnAudit({
+			const calls = auditTimer.calls();
+			const auditEntry = {
 				kind: "turn",
 				sessionId: uiSessionId,
 				worker: workerChild,
@@ -1940,14 +2189,30 @@ export async function runPiTurnInProcess(options: PiTurnOptions) {
 				setupMs: firstCall === undefined ? null : firstCall - auditStartedAt,
 				totalMs: Date.now() - auditStartedAt,
 				toolCalls: usage.toolCalls,
-				calls: auditTimer.calls(),
+				calls,
 				...auditTimer.flags(),
+			};
+			writeTurnAudit(auditEntry);
+			appendEvolutionTurnSample({
+				at: new Date().toISOString(),
+				sessionId: uiSessionId ?? null,
+				worker: workerChild,
+				outcome,
+				setupMs: auditEntry.setupMs,
+				totalMs: auditEntry.totalMs,
+				toolCalls: auditEntry.toolCalls,
+				modelMs: calls.reduce((sum, call) => sum + (call.totalMs ?? 0), 0),
+				preCallMs: auditTimer.flags().preCallMs ?? null,
+				model: session?.model ? `${session.model.provider}/${session.model.id}` : null,
 			});
 		}
 		const usage = governance.usage();
-		if (!workerChild) finishPiRunBudget(budgetCategory, usage.totalTokens, budgetReservation.reservedTokens, budgetReservation.reservationId);
-		if (autonomousExecution && !workerChild) finishAutonomousAction(outcome === "completed" ? true : outcome === "cancelled" ? "cancelled" : false, turnFailure);
-		onUsage?.(usage);
+		try { if (!workerChild) finishPiRunBudget(budgetCategory, usage.totalTokens, budgetReservation.reservedTokens, budgetReservation.reservationId); }
+		catch (error) { console.error(`[pi-turn] budget settlement failed: ${error instanceof Error ? error.message : String(error)}`); }
+		try { if (autonomousExecution && !workerChild) finishAutonomousAction(outcome === "completed" ? true : outcome === "cancelled" ? "cancelled" : false, turnFailure); }
+		catch (error) { console.error(`[pi-turn] autonomous settlement failed: ${error instanceof Error ? error.message : String(error)}`); }
+		try { onUsage?.(usage); }
+		catch (error) { console.warn(`[pi-turn] usage callback failed: ${error instanceof Error ? error.message : String(error)}`); }
 		unregisterRevocation();
 		unsubscribe?.();
 		if (uiSessionId) clearPiUiRequests(uiSessionId);
@@ -1998,7 +2263,7 @@ export async function createWarmInteractivePiSession(
 		onCheckpointMessage: _onCheckpoint,
 		budget: _budget,
 		agentDepth = 0,
-		workerChild: _workerChild,
+		workerChild = false,
 		onMandateReady: _onMandateReady,
 		workerProfileId: _wpId,
 		workerProfileName: _wpName,
@@ -2029,6 +2294,9 @@ export async function createWarmInteractivePiSession(
 		...sessionOptions,
 		permissionMode,
 		signal,
+		// A worker child keeps its process alive across turns, so initialized extension hosts
+		// are reused instead of paying their 13-16s cold start on every message.
+		reuseExtensionHosts: workerChild === true,
 		contextQuery: prompt,
 		mandateId: turnContext.mandateId,
 		jevSessionId: uiSessionId ?? randomUUID(),
@@ -2050,6 +2318,7 @@ export async function createWarmInteractivePiSession(
 		auditTimer?: ReturnType<typeof createTurnCallTimer>;
 		skipInitialUserCheckpoint: boolean;
 		checkpointWrites: Promise<void>;
+		checkpointFailure?: unknown;
 	};
 	let activeTurn: ActiveTurnHooks | undefined;
 
@@ -2079,7 +2348,9 @@ export async function createWarmInteractivePiSession(
 					const message = event.message.role === "assistant" && current.governance.violation && ["error", "aborted"].includes(event.message.stopReason)
 						? { ...event.message, errorMessage: current.governance.violation }
 						: event.message;
-					current.checkpointWrites = current.checkpointWrites.then(() => current.onCheckpointMessage!(message));
+					current.checkpointWrites = current.checkpointWrites
+						.then(() => current.onCheckpointMessage!(message))
+						.catch((error) => { current.checkpointFailure ??= error; });
 				}
 			}
 			noticeObserver.observe(event);
@@ -2111,9 +2382,9 @@ export async function createWarmInteractivePiSession(
 			const configuredBudget: PiRunBudget = { ...(budgetCategory === "personal" ? interactiveRunBudget(turnSettings) : DEFAULT_PI_RUN_BUDGET), ...turnOptions.budget };
 			const effectiveBudget = enforceHardRunLimits(
 				configuredBudget,
-				budgetCategory === "personal" ? MAX_INTERACTIVE_TOOL_CALLS : DEFAULT_PI_RUN_BUDGET.maxToolCalls,
-				budgetCategory === "personal" ? INTERACTIVE_RUN_TOKENS : DEFAULT_PI_RUN_BUDGET.maxTotalTokens,
-				budgetCategory === "personal" ? INTERACTIVE_RUN_MS : DEFAULT_PI_RUN_BUDGET.maxDurationMs,
+				budgetCategory === "personal" ? MAX_INTERACTIVE_TOOL_CALLS : WORKER_RUN_TOOL_CALLS,
+				budgetCategory === "personal" ? INTERACTIVE_RUN_TOKENS : WORKER_RUN_TOKENS,
+				budgetCategory === "personal" ? INTERACTIVE_RUN_MS : WORKER_RUN_MS,
 			);
 			const governance = createRunGovernance(effectiveBudget);
 			const ownsMandate = !turnOptions.existingMandateId;
@@ -2145,12 +2416,9 @@ export async function createWarmInteractivePiSession(
 			let outcome: MandateOutcome = "failed";
 
 			const auditStartedAt = Date.now();
-			const auditTimer = turnAuditEnabled() ? createTurnCallTimer() : undefined;
+			// Always-on: the evolution sampler needs turn metrics even when the verbose TURN_AUDIT file is off.
+			const auditTimer = createTurnCallTimer();
 
-			turnCount += 1;
-			if (turnCount > 1) {
-				await created.ensureMcpMandateGrant(turnMandateId);
-			}
 			turnContext.mandateId = turnMandateId;
 			turnContext.contextQuery = turnOptions.prompt;
 			if (turnCount > 1 || turnOptions.precomputedRuntimeContext !== undefined) {
@@ -2174,12 +2442,15 @@ export async function createWarmInteractivePiSession(
 				onEvent: turnOptions.onEvent,
 				onCheckpointMessage: turnOptions.onCheckpointMessage,
 				auditTimer,
-				skipInitialUserCheckpoint: !turnOptions.continueFromCheckpoint,
+				skipInitialUserCheckpoint: !canResumeFromCheckpoint(turnOptions.continueFromCheckpoint, session.agent.state.messages),
 				checkpointWrites: Promise.resolve(),
 			};
 			activeTurn = hooks;
 
 			try {
+				turnCount += 1;
+				// Inside the try: a failed grant must still unregister handlers and close the mandate.
+				if (turnCount > 1) await created.ensureMcpMandateGrant(turnMandateId);
 				if (turnOptions.signal?.aborted) throw turnOptions.signal.reason ?? new Error("Pi turn cancelled");
 				if (effectiveBudget.maxDurationMs !== undefined && (!Number.isFinite(effectiveBudget.maxDurationMs) || effectiveBudget.maxDurationMs <= 0)) {
 					throw new Error("Pi run time budget must be a positive finite number");
@@ -2231,12 +2502,14 @@ export async function createWarmInteractivePiSession(
 				});
 
 				if (turnOptions.signal?.aborted) abort();
-				if (turnOptions.continueFromCheckpoint) await session.agent.continue();
-				else {
+				if (canResumeFromCheckpoint(turnOptions.continueFromCheckpoint, session.agent.state.messages)) {
+					await session.agent.continue();
+				} else {
 					const prepared = await prepareImagePrompt(session, turnOptions.prompt, turnOptions.images, turnSignal);
 					await session.prompt(prepared.prompt, prepared.images?.length ? { images: prepared.images } : undefined);
 				}
 				await hooks.checkpointWrites;
+				if (hooks.checkpointFailure) throw hooks.checkpointFailure;
 				turnSignal.throwIfAborted();
 				if (governance.violation) throw new Error(governance.violation);
 
@@ -2259,7 +2532,8 @@ export async function createWarmInteractivePiSession(
 				};
 			} catch (error) {
 				let failure = error;
-				try { await hooks.checkpointWrites; } catch (checkpointError) { failure = checkpointError; }
+				await hooks.checkpointWrites;
+				if (hooks.checkpointFailure) failure = hooks.checkpointFailure;
 				if (governance.violation) throw new Error(governance.violation, { cause: error });
 				if (turnSignal.aborted) outcome = "cancelled";
 				throw failure;
@@ -2276,7 +2550,8 @@ export async function createWarmInteractivePiSession(
 				if (auditTimer) {
 					const firstCall = auditTimer.firstCallAt();
 					const usage = governance.usage();
-					writeTurnAudit({
+					const calls = auditTimer.calls();
+					const auditEntry = {
 						kind: "turn",
 						sessionId: uiSessionId,
 						worker: turnOptions.workerChild === true,
@@ -2285,11 +2560,25 @@ export async function createWarmInteractivePiSession(
 						setupMs: firstCall === undefined ? null : firstCall - auditStartedAt,
 						totalMs: Date.now() - auditStartedAt,
 						toolCalls: usage.toolCalls,
-						calls: auditTimer.calls(),
+						calls,
 						...auditTimer.flags(),
+					};
+					writeTurnAudit(auditEntry);
+					appendEvolutionTurnSample({
+						at: new Date().toISOString(),
+						sessionId: uiSessionId ?? null,
+						worker: turnOptions.workerChild === true,
+						outcome,
+						setupMs: auditEntry.setupMs,
+						totalMs: auditEntry.totalMs,
+						toolCalls: auditEntry.toolCalls,
+						modelMs: calls.reduce((sum, call) => sum + (call.totalMs ?? 0), 0),
+						preCallMs: auditTimer.flags().preCallMs ?? null,
+						model: session.model ? `${session.model.provider}/${session.model.id}` : null,
 					});
 				}
-				turnOptions.onUsage?.(governance.usage());
+				try { turnOptions.onUsage?.(governance.usage()); }
+				catch (error) { console.warn(`[pi-turn] usage callback failed: ${error instanceof Error ? error.message : String(error)}`); }
 				if (uiSessionId) clearPiUiRequests(uiSessionId);
 				if (ownsMandate) closeExecutionMandate(turnMandateId, outcome);
 				await created.disposeBrowser().catch(() => undefined);

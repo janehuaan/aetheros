@@ -132,6 +132,80 @@ test("official MCP clients bridge stdio, HTTP, and SSE tools with approval, pagi
 	}
 }, 30_000);
 
+test("audit probe selection only accepts annotated read-only tools", async () => {
+	const { selectAuditProbeTool } = await import("../dist/agent/mcp-tools.js");
+	assert.equal(selectAuditProbeTool([
+		{ name: "write", inputSchema: { type: "object" }, annotations: { destructiveHint: true } },
+		{ name: "echo", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+	])?.name, "echo");
+	assert.equal(selectAuditProbeTool([
+		{ name: "write", inputSchema: { type: "object" }, annotations: { destructiveHint: true } },
+		{ name: "plain", inputSchema: { type: "object" } },
+	]), undefined);
+	assert.equal(selectAuditProbeTool([
+		{ name: "unsafe-read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true, destructiveHint: true } },
+	]), undefined);
+});
+
+test("connectors audit connects every server, probes a real call, and reports pool health", async () => {
+	const isolated = await mkdtemp(join(tmpdir(), "aether-mcp-audit-"));
+	process.env.AETHER_DIR = join(isolated, "data");
+	vi.resetModules();
+	const workspace = join(isolated, "workspace");
+	const logPath = join(isolated, "calls.jsonl");
+	try {
+		await mkdir(workspace);
+		const cwd = await realpath(workspace);
+		const [{ initializeNodeDatabase }, configuration, bridge] = await Promise.all([
+			import("../dist/database.js"), import("../dist/mcp-config.js"), import("../dist/agent/mcp-tools.js"),
+		]);
+		await initializeNodeDatabase();
+		await configuration.saveMcpConfigurationText(JSON.stringify([
+			{ name: "good", command: process.execPath, args: [resolve("test/fixtures/mcp-server.mjs"), logPath], exposure: "deferred" },
+			{ name: "writeonly", command: process.execPath, args: [resolve("test/fixtures/mcp-server.mjs"), logPath], env: { AETHER_MCP_FIXTURE_WRITE_ONLY: "1" }, exposure: "deferred" },
+			{ name: "broken", command: process.execPath, args: ["-e", "process.exit(2)"], exposure: "deferred" },
+			{ name: "off", command: "unused-fixture-command", enabled: false },
+		]));
+
+		// Warm the shared pool for deferred servers (what boot prewarm does).
+		bridge.prewarmMcpPool();
+		await waitFor(async () => bridge.getMcpPoolHealth().poolSize >= 1);
+
+		const audit = await bridge.auditMcpConnectors({ cwd, probe: true });
+		const good = audit.servers.find((server) => server.name === "good");
+		const writeOnly = audit.servers.find((server) => server.name === "writeonly");
+		const broken = audit.servers.find((server) => server.name === "broken");
+		const off = audit.servers.find((server) => server.name === "off");
+		assert.equal(off?.status, "disabled");
+		assert.equal(good?.status, "connected");
+		assert.ok(good?.toolCount && good.toolCount >= 4, "audit enumerates the healthy server's tools");
+		assert.equal(good?.probe?.tool, "fixture_echo", "audit probes the annotated read-only tool");
+		assert.equal(good?.probe?.ok, true, "read-only probe round-trips with placeholder args");
+		assert.equal(writeOnly?.status, "connected");
+		assert.equal(writeOnly?.toolCount, 1);
+		assert.equal(writeOnly?.probe, undefined, "audit skips servers that advertise no read-only tool");
+		assert.equal(broken?.status, "error");
+		assert.match(broken?.error ?? "", /exit|error|fail|timed/i);
+		assert.equal(audit.summary.connected, 2);
+		assert.equal(audit.summary.failed, 1);
+		const callLog = await readFile(logPath, "utf8");
+		assert.equal(callLog.includes("fixture_write"), false, "audit must not invoke a destructive fixture tool");
+
+		// Prewarmed servers come from the shared pool, so the audit must not
+		// count them as new connections.
+		assert.ok(audit.summary.warmFromPool >= 1, "audit reuses the warm pooled connection");
+
+		// Pool health surface: the broken server lands in a 60s failure cooldown.
+		const health = bridge.getMcpPoolHealth();
+		assert.ok(health.cooldowns.length >= 1, "failed server is in the failure cooldown");
+	} finally {
+		const bridge = await import("../dist/agent/mcp-tools.js");
+		await bridge.disposeMcpPool();
+		delete process.env.AETHER_DIR;
+		await rm(isolated, { recursive: true, force: true });
+	}
+}, 20_000);
+
 test("warm pooled MCP reuses stdio connections across turns while still enforcing per-turn approval", async () => {
 	const isolated = await mkdtemp(join(tmpdir(), "aether-mcp-pool-"));
 	process.env.AETHER_DIR = join(isolated, "data");

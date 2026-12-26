@@ -16,6 +16,14 @@ const NON_RETRYABLE_CHANNELS = new Set([
 	"harness_benchmark_run",
 	"harness_official_run",
 	"harness_accept",
+	// These have no idempotency key: a retry after an ambiguous transport failure
+	// can fork twice, compact twice, dispatch the same prompt twice, answer the same
+	// UI request twice, or create two SuperAgent tickets.
+	"fork_conversation",
+	"compact_conversation",
+	"conversation_dispatch",
+	"respond_conversation_ui",
+	"superagent_submit",
 ]);
 
 /** Only retry ambiguous transport failures for calls with an idempotency key. */

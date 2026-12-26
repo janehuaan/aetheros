@@ -1,9 +1,10 @@
-import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ReactNode, startTransition, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { desktopApi, type ConversationWatchSnapshot } from "./api";
 import { setAgentOSLiveSession, setAgentOSRuntimeSnapshot } from "./lib/agent-os";
 import { useGitStatus } from "./lib/use-git-status";
 import { desktopCapabilities } from "./lib/platform";
 import { beginConversationRead, claimConversationResync, isLatestConversationRead } from "./lib/conversation-read-version";
+import { initialSessionState, selectRunningTools, selectSettledTools, sessionReducer, type ProviderRetry, type SessionAction } from "./lib/session-state";
 import {
 	appendStreamingMessageTextDelta,
 	createEmptyConversationSnapshot,
@@ -17,13 +18,12 @@ import { formatAgentError } from "./lib/agent-error";
 import { shouldDismissInterruptedStreamError, terminalTurnNotice } from "./lib/turn-progress";
 import { reusableSubmissionId, type AmbiguousSendRetry } from "./lib/ambiguous-send-retry";
 import { SendStopGate } from "./lib/send-stop-gate";
-import { SETTLED_TOOL_TTL_MS, type SettledTool } from "./lib/tool-timeline";
+import { type SettledTool } from "./lib/tool-timeline";
 import { ArrowLeft, Bell, RefreshCw, X } from "./components/icons.tsx";
 import { ReferenceWorkspacePreview } from "./components/surfaces/workspace/workspace-preview";
 import type { AppMode } from "./components/surfaces/workspace/mode-tab-bar";
 import { ProviderAuthDialog } from "./components/surfaces/dialogs/provider-auth-dialog";
 import { EditProfileDialog } from "./components/surfaces/dialogs/edit-profile-dialog";
-import { AuthAccountDialog } from "./components/surfaces/dialogs/auth-account-dialog";
 import { RenameConversationDialog } from "./components/surfaces/dialogs/rename-conversation-dialog";
 import { DeleteConversationDialog } from "./components/surfaces/dialogs/delete-conversation-dialog";
 import { DeleteProjectDialog, type DeleteProjectTarget } from "./components/surfaces/dialogs/delete-project-dialog";
@@ -149,7 +149,28 @@ import type {
 } from "./types";
 
 export function App() {
-	const [jevConfirmations, setJevConfirmations] = useState<JevConfirmationRequest[]>([]);
+	// One reducer owns every event-derived live value (tools, approvals, notices, retry,
+	// turn progress, meta). Components read the store; nothing keeps a second copy.
+	const [sessionState, dispatchSession] = useReducer(sessionReducer, undefined, () => initialSessionState());
+	const sessionStateRef = useRef(sessionState);
+	useEffect(() => { sessionStateRef.current = sessionState; }, [sessionState]);
+	/** Reduce synchronously so updater-style setters never read a stale value in the same tick. */
+	const applySession = useCallback((action: SessionAction): void => {
+		sessionStateRef.current = sessionReducer(sessionStateRef.current, action);
+		dispatchSession(action);
+	}, []);
+	function resolveUpdater<T>(next: T | ((previous: T) => T), previous: T): T {
+		return typeof next === "function" ? (next as (value: T) => T)(previous) : next;
+	}
+	const jevConfirmations = sessionState.approvals;
+	const setJevConfirmations = useCallback((next: JevConfirmationRequest[] | ((previous: JevConfirmationRequest[]) => JevConfirmationRequest[])) => {
+		const value = resolveUpdater(next, sessionStateRef.current.approvals);
+		if (value.length === 0) {
+			for (const request of sessionStateRef.current.approvals) applySession({ type: "approval-resolve", requestId: request.requestId });
+			return;
+		}
+		applySession({ type: "approval-merge", requests: value });
+	}, [applySession]);
 	const [respondingJevConfirmation, setRespondingJevConfirmation] = useState<string>();
 	const [setup, setSetup] = useState<{
 		checked: boolean;
@@ -195,15 +216,14 @@ export function App() {
 		[],
 	);
 	const [respondingConversationUiRequestId, setRespondingConversationUiRequestId] = useState<string>();
-	const [extensionNotice, setExtensionNotice] = useState<ExtensionNotice>();
-	const [providerRetry, setProviderRetry] = useState<{
-		instanceId: string;
-		status: number;
-		attempt: number;
-		retryAfterSec?: number;
-		retryUntil?: number;
-		message: string;
-	}>();
+	const extensionNotice = sessionState.extensionNotice;
+	const setExtensionNotice = useCallback((next: ExtensionNotice | undefined | ((previous: ExtensionNotice | undefined) => ExtensionNotice | undefined)) => {
+		applySession({ type: "notice-set", notice: resolveUpdater(next, sessionStateRef.current.extensionNotice) });
+	}, [applySession]);
+	const providerRetry = sessionState.providerRetry;
+	const setProviderRetry = useCallback((next: ProviderRetry | undefined | ((previous: ProviderRetry | undefined) => ProviderRetry | undefined)) => {
+		applySession({ type: "provider-retry-set", retry: resolveUpdater(next, sessionStateRef.current.providerRetry) });
+	}, [applySession]);
 	const [retryNowMs, setRetryNowMs] = useState(() => Date.now());
 	const reportedDiagnosticsRef = useRef<Set<string>>(new Set());
 	useEffect(() => {
@@ -222,7 +242,10 @@ export function App() {
 		return () => clearTimeout(timer);
 	}, [extensionNotice]);
 	/** info notify (e.g. TPS) shown under the latest assistant reply, not the top bar */
-	const [turnMeta, setTurnMeta] = useState<{ instanceId: string; message: string }>();
+	const turnMeta = sessionState.turnMeta;
+	const setTurnMeta = useCallback((next: { instanceId: string; message: string } | undefined | ((previous: { instanceId: string; message: string } | undefined) => { instanceId: string; message: string } | undefined)) => {
+		applySession({ type: "turn-meta", meta: resolveUpdater(next, sessionStateRef.current.turnMeta) });
+	}, [applySession]);
 	const [composerDraftRequest, setComposerDraftRequest] = useState<{ id: string; text: string; images?: string[] }>();
 	const [selectedInstanceId, setSelectedInstanceId] = useState<string | undefined>(() => {
 		if (typeof window === "undefined") return undefined;
@@ -270,7 +293,10 @@ export function App() {
 	const queuedFollowUpsRef = useRef(queuedFollowUps);
 	const queuedFollowUpRevisionsRef = useRef<Record<string, number>>({});
 	const queuedFollowUpSyncsRef = useRef<Record<string, number>>({});
-	const [turnProgress, setTurnProgress] = useState<TurnProgress>();
+	const turnProgress = sessionState.turn;
+	const setTurnProgress = useCallback((next: TurnProgress | undefined | ((previous: TurnProgress | undefined) => TurnProgress | undefined)) => {
+		applySession({ type: "turn-set", turn: resolveUpdater(next, sessionStateRef.current.turn) });
+	}, [applySession]);
 	const [showCreateTask, setShowCreateTask] = useState(false);
 	const [taskPrefill, setTaskPrefill] = useState<{ title?: string; prompt?: string; goalId?: string }>({});
 	const [renamingConversation, setRenamingConversation] = useState<AgentInstance>();
@@ -284,12 +310,20 @@ export function App() {
 	const logRequestId = useRef(0);
 	const [workspaceMemory, setWorkspaceMemory] = useState<string[]>([]);
 	const [workspaceSummary, setWorkspaceSummary] = useState<WorkspaceSummary>();
-	const [runningTools, setRunningTools] = useState<RunningTool[]>([]);
-	// Tools that ended but whose result message has not arrived yet. They stay
-	// on screen briefly so the thread does not collapse in the gap between
-	// `tool_execution_end` and the `toolResult` message that follows it.
-	const [settledTools, setSettledTools] = useState<SettledTool[]>([]);
-	const [toolDurations, setToolDurations] = useState<Record<string, number>>({});
+	// Tools that ended but whose result message has not arrived yet stay settled
+	// briefly so the thread does not collapse between `tool_execution_end` and
+	// the `toolResult` message that follows it.
+	const runningTools = useMemo(() => selectRunningTools(sessionState), [sessionState]);
+	const settledTools = useMemo(() => selectSettledTools(sessionState), [sessionState]);
+	const toolDurations = sessionState.toolDurations;
+	const setSettledTools = useCallback((next: SettledTool[] | ((previous: SettledTool[]) => SettledTool[])) => {
+		const value = resolveUpdater(next, selectSettledTools(sessionStateRef.current));
+		if (value.length === 0) { applySession({ type: "clear-settled" }); return; }
+		// Rebuild the settled set from the caller's array (filters are the only other use).
+		for (const id of Object.keys(sessionStateRef.current.settled)) {
+			if (!value.some((tool) => tool.toolCallId === id)) applySession({ type: "settled-drop", toolCallId: id });
+		}
+	}, [applySession]);
 	const [visionFallback, setVisionFallback] = useState<VisionFallbackConfig>();
 	const [workspaceIntelligenceRuns, setWorkspaceIntelligenceRuns] = useState<string[]>([]);
 	const [intelligenceDetail, setIntelligenceDetail] = useState<string>("");
@@ -319,8 +353,6 @@ export function App() {
 	}>({});
 	const [includeStopped, setIncludeStopped] = useState(true);
 	const [userProfile, setUserProfile] = useState<{ nickname?: string; avatarEmoji?: string; avatarUrl?: string; updatedAt?: string }>({});
-	const [editingProfile, setEditingProfile] = useState(false);
-	const [accountDialogOpen, setAccountDialogOpen] = useState(false);
 	const [showShortcutsDialog, setShowShortcutsDialog] = useState(false);
 	const [previewFileRequest, setPreviewFileRequest] = useState<FilePreviewRequest | null>(null);
 
@@ -387,23 +419,30 @@ export function App() {
 	 *  poll-sized chunks (the poll only runs every few seconds while streaming). */
 	const liveStreamRef = useRef<Record<string, { text: string; turnKey?: string; pendingDelta?: string }>>({});
 	const streamFlushFrameRef = useRef<number | undefined>(undefined);
-	const flushPendingStreamText = useCallback((targetInstanceId?: string) => {
+	const flushPendingStreamText = useCallback((targetInstanceId?: string, final = false) => {
 		if (streamFlushFrameRef.current !== undefined) {
 			cancelAnimationFrame(streamFlushFrameRef.current);
 			streamFlushFrameRef.current = undefined;
 		}
 		const ids = targetInstanceId ? [targetInstanceId] : Object.keys(liveStreamRef.current);
-		for (const id of ids) {
-			const live = liveStreamRef.current[id];
-			if (!live || !live.pendingDelta) continue;
-			const delta = live.pendingDelta;
-			const accumulatedText = live.text;
-			const turnKey = live.turnKey ?? "active";
-			live.pendingDelta = "";
-			setConversation((current) =>
-				appendStreamingMessageTextDelta(current, id, turnKey, accumulatedText, delta),
-			);
-		}
+		const apply = () => {
+			for (const id of ids) {
+				const live = liveStreamRef.current[id];
+				if (!live || !live.pendingDelta) continue;
+				const delta = live.pendingDelta;
+				const accumulatedText = live.text;
+				const turnKey = live.turnKey ?? "active";
+				live.pendingDelta = "";
+				setConversation((current) =>
+					appendStreamingMessageTextDelta(current, id, turnKey, accumulatedText, delta),
+				);
+			}
+		};
+		// Streaming text is cosmetic compared with typing, scrolling and tool state. Marking it
+		// as a transition keeps the composer responsive while a long answer is arriving; the
+		// final flush (text_end/message_end) stays synchronous so no character is left behind.
+		if (final) apply();
+		else startTransition(apply);
 	}, []);
 	const ambiguousSendRetriesRef = useRef<Record<string, AmbiguousSendRetry>>({});
 	const sendStopGateRef = useRef(new SendStopGate());
@@ -417,9 +456,13 @@ export function App() {
 			return;
 		}
 		runningToolsInstanceIdRef.current = undefined;
-		setRunningTools([]);
-		setSettledTools([]);
-	}, []);
+		// Only the RUNNING cards go now. The settled ones must survive their
+		// 2.5s TTL: dropping them here collapses the thread right at settlement,
+		// and the clamp-scroll fires before the ResizeObserver refreshes its
+		// height snapshot — the follow logic misreads it as the user scrolling
+		// up, and the view never jumps to the latest message.
+		applySession({ type: "tools-clear" });
+	}, [applySession]);
 	/**
 	 * Drop every local "this turn is running" marker for one instance. The daemon
 	 * owns the authoritative run state, so both the settlement event and the
@@ -621,7 +664,6 @@ export function App() {
 		try {
 			const next = await desktopApi.saveUserProfile(profile);
 			setUserProfile(next ?? {});
-			setEditingProfile(false);
 		} catch (caught) {
 			setError(caught instanceof Error ? caught.message : String(caught));
 		} finally {
@@ -880,6 +922,18 @@ export function App() {
 				void refresh();
 				return;
 			}
+			if (eventType === "plan_updated") {
+				window.dispatchEvent(new CustomEvent("aether:plan-event", { detail: (payload.event as Record<string, unknown>).plan }));
+				return;
+			}
+			if (eventType === "subagent_event") {
+				window.dispatchEvent(new CustomEvent("aether:subagent-event", { detail: (payload.event as Record<string, unknown>).task }));
+				return;
+			}
+			if (eventType === "btw_event") {
+				window.dispatchEvent(new CustomEvent("aether:btw-event", { detail: payload.event }));
+				return;
+			}
 			if (eventType === "desktop_notification") {
 				void refresh();
 				setExtensionNotice({ id: crypto.randomUUID(), message: String(event.message ?? event.title ?? "任务状态已更新"), type: "info" });
@@ -917,6 +971,11 @@ export function App() {
 							resyncPendingInstancesRef.current.delete(sessionId);
 						}
 						reconcileDispatchingFromSnapshot(sessionId, next.state?.isDispatching);
+						// A snapshot taken while the daemon compacts history is incomplete: new messages
+						// may be missing and the branch may be mid-rewrite. Accepting it here would
+						// drop the freshly submitted user message, clear the optimistic copy that is
+						// its only visible form, and leave nothing on screen until the next poll — // which is exactly the "message sent but not rendered for a minute" report.
+						if (next.state?.isCompacting) return;
 						if (!next.state?.isStreaming) clearRunningTools(sessionId);
 						setConversation(next);
 						setOptimisticMessage((pending) => pending?.instanceId === sessionId ? undefined : pending);
@@ -930,7 +989,7 @@ export function App() {
 							instanceId: sessionId,
 							stage: "thinking",
 							label: "事件同步恢复，正在继续处理…",
-							startedAt: Date.now(),
+							startedAt: sessionStateRef.current.turn?.instanceId === sessionId ? (sessionStateRef.current.turn?.startedAt ?? Date.now()) : Date.now(),
 						} : undefined);
 						syncQueuedFollowUps(sessionId, (snapshot) => {
 							if (selectedInstanceIdRef.current !== sessionId) return;
@@ -949,7 +1008,7 @@ export function App() {
 							}];
 						});
 						runningToolsInstanceIdRef.current = resumedTools.length > 0 ? sessionId : undefined;
-						setRunningTools(resumedTools);
+						applySession({ type: "tools-resumed", tools: resumedTools });
 						if (typeof snapshot.running === "boolean") {
 							setStreamingInstances((previous) => {
 								const updated = new Set(previous);
@@ -1089,14 +1148,14 @@ export function App() {
 						}
 					}
 				} else if (streamEventType === "text_end") {
-					flushPendingStreamText(streamInstanceId);
+					flushPendingStreamText(streamInstanceId, true);
 				}
 			} else if (
 				eventType === "message_end" ||
 				eventType === "turn_end" ||
 				eventType === "agent_end"
 			) {
-				flushPendingStreamText(payload.instanceId);
+				flushPendingStreamText(payload.instanceId, true);
 			}
 
 			setTurnProgress((current) =>
@@ -1129,6 +1188,8 @@ export function App() {
 				if (turnError) {
 					setError((current) => shouldDismissInterruptedStreamError(event.status, turnError, current) ? undefined : current);
 				}
+				// The plan panel is a live run indicator, not a permanent artifact.
+				window.dispatchEvent(new CustomEvent("aether:turn-settled", { detail: { sessionId: payload.instanceId, status: event.status } }));
 			}
 			if (payload.instanceId) {
 				if (
@@ -1173,7 +1234,10 @@ export function App() {
 				for (const rawDiag of list) {
 					if (!isRecord(rawDiag) || typeof rawDiag.message !== "string") continue;
 					const diagType = rawDiag.type === "error" || rawDiag.type === "warning" ? rawDiag.type : "info";
-					const dedupeKey = `${payload.instanceId}:${diagType}:${rawDiag.message}`;
+					// Skill/resource diagnostics are emitted when every fresh Pi session loads its
+					// resource loader. The same warning is global to the install, so don't resurface it
+					// for each new conversation; distinct diagnostics still get their own notice.
+					const dedupeKey = `${diagType}:${rawDiag.message}`;
 					if (reportedDiagnosticsRef.current.has(dedupeKey)) continue;
 					reportedDiagnosticsRef.current.add(dedupeKey);
 					if (diagType === "info") {
@@ -1500,43 +1564,19 @@ export function App() {
 				if (!toolCallId || !toolName || selectedInstanceIdRef.current !== payload.instanceId) return;
 				runningToolsInstanceIdRef.current = payload.instanceId;
 				const now = Date.now();
-				setRunningTools((current) => {
-					const existingTool = current.find((tool) => tool.toolCallId === toolCallId);
-					const next: RunningTool = {
-						toolCallId,
-						toolName,
-						status: eventType === "tool_execution_update" ? "updating" : "running",
-						args: (payload.event as { args?: unknown }).args,
-						partialResult: (payload.event as { partialResult?: unknown }).partialResult,
-						startedAt: existingTool?.startedAt ?? now,
-						updatedAt: now,
-					};
-					const existing = current.findIndex((tool) => tool.toolCallId === toolCallId);
-					if (existing === -1) return [...current, next];
-					return current.map((tool, index) => (index === existing ? next : tool));
-				});
+				if (eventType === "tool_execution_update") {
+					applySession({ type: "tool-update", toolCallId, toolName, args: (payload.event as { args?: unknown }).args, partialResult: (payload.event as { partialResult?: unknown }).partialResult, now });
+				} else {
+					applySession({ type: "tool-start", toolCallId, toolName, args: (payload.event as { args?: unknown }).args, now });
+				}
 				return;
 			}
 			if (eventType === "tool_execution_end") {
 				const toolCallId = typeof payload.event.toolCallId === "string" ? payload.event.toolCallId : undefined;
 				if (toolCallId && selectedInstanceIdRef.current === payload.instanceId) {
-					const now = Date.now();
-					setRunningTools((current) => {
-						const existing = current.find((tool) => tool.toolCallId === toolCallId);
-						if (existing) {
-							const duration = Math.max(1, now - existing.startedAt);
-							setToolDurations((prev) => ({ ...prev, [toolCallId]: duration }));
-							// Keep the card on screen until its result message
-							// arrives. Removing it here emptied that space and
-							// collapsed the thread, which the scroll owner read
-							// as the user scrolling up.
-							setSettledTools((prev) => [
-								...prev.filter((tool) => tool.toolCallId !== toolCallId),
-								{ ...existing, status: "completed", completedAt: now, settledAt: now },
-							]);
-						}
-						return current.filter((tool) => tool.toolCallId !== toolCallId);
-					});
+					// Keep the card on screen until its result message arrives: settling
+					// bridges the gap and the thread does not collapse under the user.
+					applySession({ type: "tool-end", toolCallId, now: Date.now() });
 				}
 				return;
 			}
@@ -1764,11 +1804,7 @@ export function App() {
 	useEffect(() => {
 		if (settledTools.length === 0) return;
 		const interval = setInterval(() => {
-			const now = Date.now();
-			setSettledTools((current) => {
-				const active = current.filter((tool) => now - tool.settledAt < SETTLED_TOOL_TTL_MS);
-				return active.length === current.length ? current : active;
-			});
+			applySession({ type: "settle-expired", now: Date.now() });
 		}, 500);
 		return () => clearInterval(interval);
 	}, [settledTools.length]);
@@ -1992,6 +2028,13 @@ export function App() {
 					)
 					: false;
 				const streamConnected = streamConnectedInstanceId === instanceId;
+				// Same rule as the resync path: a mid-compaction snapshot is unreliable about what is in
+				// the journal. Keep what is on screen, retry sooner, and do not settle the optimistic
+				// message — it is the only copy of the user's words while the journal is being rewritten.
+				if (next.state?.isCompacting) {
+					if (!disposed) timer = window.setTimeout(poll, 1_000);
+					return;
+				}
 				const settledSinceLastStart = settledTurnInstancesRef.current.has(instanceId);
 				const serverStreaming = Boolean(next.state?.isStreaming) && !settledSinceLastStart;
 				delay = (pending && !messageAccepted) || (serverStreaming && !streamConnected) ? 250 : 15_000;
@@ -4085,7 +4128,6 @@ return deleted;
 			appMode={appMode}
 			sidebarOpen={sidebarOpen}
 			userProfile={userProfile}
-			onOpenAccount={() => setAccountDialogOpen(true)}
 			onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
 			onCollapseSidebar={() => setSidebarOpen(false)}
 			onSelectConversation={(instanceId) => {
@@ -4301,18 +4343,6 @@ return deleted;
 				/>
 			)}
 
-			{(editingProfile || accountDialogOpen) && (
-				<AuthAccountDialog
-					profile={userProfile}
-					busy={busy === "save-profile"}
-					onClose={() => {
-						setEditingProfile(false);
-						setAccountDialogOpen(false);
-					}}
-					onSaveLocalProfile={saveUserProfile}
-					onProfileChanged={(updated) => setUserProfile((prev) => ({ ...prev, ...updated }))}
-				/>
-			)}
 
 			{authDialog && (
 				<ProviderAuthDialog

@@ -37,3 +37,29 @@ test("an oversized reference identity is omitted as a whole while other referenc
 	const metadata = JSON.parse(rendered.split("\n").find((line) => line.startsWith("Memory reference ")).slice("Memory reference ".length));
 	assert.equal(metadata.referenceId, record.id);
 });
+
+test("starved references are dropped from the tail instead of inlining near-zero previews", async () => {
+	const { formatRuntimeContext, MAX_CONTEXT_CHARS } = await import("../dist/context-formatter.js");
+	const memories = Array.from({ length: 16 }, (_, index) => {
+		const content = `Memory ${index}: ${"meaningful preview content ".repeat(40)}`;
+		return { id: `reference-${index}`, source: "project_memory", scope: "project", label: `label-${index}`, content,
+			version: createHash("sha256").update(content).digest("hex"), totalChars: content.length };
+	});
+	// Three fat world sections squeeze the memory previews; the budget checker must
+	// keep only as many references as can still carry a meaningful preview.
+	const worldSections = Array.from({ length: 3 }, (_, index) => ({
+		content: `Section ${index}\n${"y".repeat(1100)}`,
+		fallback: `Section ${index} fallback`,
+	}));
+	const rendered = formatRuntimeContext(worldSections, memories, { maxChars: MAX_CONTEXT_CHARS + 2_000 });
+	const metadata = rendered.split("\n").filter((line) => line.startsWith("Memory reference ")).map((line) => JSON.parse(line.slice("Memory reference ".length)));
+	assert.ok(metadata.length < 16, `expected starved tail references to be dropped, got ${metadata.length}`);
+	assert.ok(metadata.length > 0, "expected at least one usable inline reference");
+	for (const reference of metadata) {
+		assert.ok(reference.nextOffset >= 80, `kept reference ${reference.referenceId} has a starved preview (${reference.nextOffset} chars)`);
+	}
+	// Highest-ranked references survive; the tail is what gets dropped.
+	assert.deepEqual(metadata.map((entry) => entry.referenceId), memories.slice(0, metadata.length).map((memory) => memory.id));
+	assert.ok(rendered.length <= MAX_CONTEXT_CHARS + 2_000);
+	assert.ok(rendered.endsWith("</aether_runtime_context>"));
+});

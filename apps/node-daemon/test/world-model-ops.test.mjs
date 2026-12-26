@@ -28,34 +28,34 @@ test("observations project atomically, preserve history, support reversible iden
 		assert.throws(() => world.deleteWorldRetentionPolicy("*", "*"), /cannot be deleted/);
 		const observedAt = new Date().toISOString();
 		const first = world.recordWorldObservation({
-			source: "workspace-scanner", sourceRef: "scan-1", sourceNamespace: "repo", sourceKey: "openpi-next",
-			entityType: "repository", displayName: "OpenPI Next", attributes: { branch: "main", clean: false },
+			source: "workspace-scanner", sourceRef: "scan-1", sourceNamespace: "repo", sourceKey: "aetheros",
+			entityType: "repository", displayName: "AetherOS Next", attributes: { branch: "main", clean: false },
 			relations: [{ predicate: "belongs_to", objectNamespace: "org", objectKey: "aetheros", objectType: "organization" }],
-			authorizationScope: "workspace:/tmp/openpi-next", observedAt,
+			authorizationScope: "workspace:/tmp/aetheros", observedAt,
 		});
 		const duplicate = world.recordWorldObservation({
-			source: "workspace-scanner", sourceRef: "scan-1", sourceNamespace: "repo", sourceKey: "openpi-next",
-			entityType: "repository", displayName: "OpenPI Next", attributes: { branch: "main", clean: false },
+			source: "workspace-scanner", sourceRef: "scan-1", sourceNamespace: "repo", sourceKey: "aetheros",
+			entityType: "repository", displayName: "AetherOS Next", attributes: { branch: "main", clean: false },
 			relations: [{ predicate: "belongs_to", objectNamespace: "org", objectKey: "aetheros", objectType: "organization" }],
-			authorizationScope: "workspace:/tmp/openpi-next", observedAt,
+			authorizationScope: "workspace:/tmp/aetheros", observedAt,
 		});
 		assert.equal(duplicate.duplicate, true);
 		assert.equal(duplicate.observationId, first.observationId);
 		assert.throws(() => world.recordWorldObservation({
-			source: "workspace-scanner", sourceRef: "scan-1", sourceNamespace: "repo", sourceKey: "openpi-next",
-			entityType: "repository", displayName: "OpenPI Next", attributes: { branch: "wrong" },
-			authorizationScope: "workspace:/tmp/openpi-next", observedAt,
+			source: "workspace-scanner", sourceRef: "scan-1", sourceNamespace: "repo", sourceKey: "aetheros",
+			entityType: "repository", displayName: "AetherOS Next", attributes: { branch: "wrong" },
+			authorizationScope: "workspace:/tmp/aetheros", observedAt,
 		}), /reused with different content/, "a source identity cannot silently discard changed observation data");
 
 		const older = world.recordWorldObservation({
-			source: "workspace-scanner", sourceRef: "scan-older", sourceNamespace: "repo", sourceKey: "openpi-next",
-			entityType: "repository", attributes: { branch: "old" }, authorizationScope: "workspace:/tmp/openpi-next",
+			source: "workspace-scanner", sourceRef: "scan-older", sourceNamespace: "repo", sourceKey: "aetheros",
+			entityType: "repository", attributes: { branch: "old" }, authorizationScope: "workspace:/tmp/aetheros",
 			observedAt: new Date(Date.parse(observedAt) - 60_000).toISOString(),
 		});
 		assert.equal(older.entityId, first.entityId);
 		const projected = world.getWorldEntity(first.entityId);
 		assert.equal(projected.attributes.find((attribute) => attribute.attribute === "branch").value, "main");
-		const retraction = world.recordWorldObservation({ source: "workspace-scanner", sourceRef: "scan-retraction", sourceNamespace: "repo", sourceKey: "openpi-next", entityType: "repository", relations: [{ predicate: "belongs_to", objectNamespace: "org", objectKey: "aetheros", assertion: "retracted" }], authorizationScope: "workspace:/tmp/openpi-next", observedAt: new Date(Date.parse(observedAt) + 1000).toISOString() });
+		const retraction = world.recordWorldObservation({ source: "workspace-scanner", sourceRef: "scan-retraction", sourceNamespace: "repo", sourceKey: "aetheros", entityType: "repository", relations: [{ predicate: "belongs_to", objectNamespace: "org", objectKey: "aetheros", assertion: "retracted" }], authorizationScope: "workspace:/tmp/aetheros", observedAt: new Date(Date.parse(observedAt) + 1000).toISOString() });
 		assert.equal(retraction.entityId, first.entityId);
 		assert.equal(world.getWorldEntity(first.entityId).relations.find((relation) => relation.predicate === "belongs_to").assertion, "retracted");
 
@@ -69,10 +69,10 @@ test("observations project atomically, preserve history, support reversible iden
 		assert.notEqual(unlinked.entityId, first.entityId);
 
 		const ttlBaseAt = new Date().toISOString();
-		world.recordWorldObservation({ source: "monitor", sourceRef: "temp-base", sourceNamespace: "repo", sourceKey: "openpi-next", entityType: "repository", displayName: "Stable Name", attributes: { temporary: "stable" }, relations: [{ predicate: "watched_by", objectNamespace: "service", objectKey: "monitor", objectType: "service" }], authorizationScope: "persistent", observedAt: ttlBaseAt });
+		world.recordWorldObservation({ source: "monitor", sourceRef: "temp-base", sourceNamespace: "repo", sourceKey: "aetheros", entityType: "repository", displayName: "Stable Name", attributes: { temporary: "stable" }, relations: [{ predicate: "watched_by", objectNamespace: "service", objectKey: "monitor", objectType: "service" }], authorizationScope: "persistent", observedAt: ttlBaseAt });
 		const expiringObservedAt = new Date(Date.now() + 1000).toISOString();
 		const expiresAt = new Date(Date.now() + 60_000).toISOString();
-		world.recordWorldObservation({ source: "monitor", sourceRef: "temp-1", sourceNamespace: "repo", sourceKey: "openpi-next", entityType: "repository", displayName: "Temporary Name", attributes: { temporary: "ephemeral" }, relations: [{ predicate: "watched_by", objectNamespace: "service", objectKey: "monitor", objectType: "service", assertion: "retracted" }], authorizationScope: "ephemeral", observedAt: expiringObservedAt, expiresAt });
+		world.recordWorldObservation({ source: "monitor", sourceRef: "temp-1", sourceNamespace: "repo", sourceKey: "aetheros", entityType: "repository", displayName: "Temporary Name", attributes: { temporary: "ephemeral" }, relations: [{ predicate: "watched_by", objectNamespace: "service", objectKey: "monitor", objectType: "service", assertion: "retracted" }], authorizationScope: "ephemeral", observedAt: expiringObservedAt, expiresAt });
 		assert.equal(world.getWorldEntity(first.entityId, new Date(Date.now() + 30_000)).attributes.find((attribute) => attribute.attribute === "temporary").value, "ephemeral");
 		const afterExpiry = world.getWorldEntity(first.entityId, new Date(Date.now() + 120_000));
 		assert.equal(afterExpiry.displayName, "Stable Name", "an expired name yields to the newest surviving observation");

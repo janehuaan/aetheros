@@ -8,7 +8,12 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 export function createFixtureMcpServer(workspace, logPath) {
 	const server = new Server({ name: "Aether MCP fixture", version: "1.0.0" }, { capabilities: { tools: {} } });
 	const log = async (event) => { if (logPath) await appendFile(logPath, `${JSON.stringify(event)}\n`); };
-	server.setRequestHandler(ListToolsRequestSchema, async (request) => request.params?.cursor === "second"
+	const writeOnly = process.env.AETHER_MCP_FIXTURE_WRITE_ONLY === "1";
+	server.setRequestHandler(ListToolsRequestSchema, async (request) => writeOnly
+		? { tools: [
+			{ name: "fixture_write", description: "Write one isolated fixture file", annotations: { destructiveHint: true }, inputSchema: { type: "object", properties: { text: { type: "string" }, path: { type: "string" } }, required: ["text"] } },
+		] }
+		: request.params?.cursor === "second"
 		? { tools: [
 			{ name: "fixture_slow", description: "Wait for cancellation", inputSchema: { type: "object", properties: {} } },
 			{ name: "fixture_error", description: "Return a tool error", inputSchema: { type: "object", properties: {} } },

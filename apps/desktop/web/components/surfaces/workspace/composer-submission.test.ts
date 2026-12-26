@@ -129,9 +129,9 @@ describe("ReferenceWorkspacePreview composer submission callbacks", () => {
 });
 
 describe("profile menu navigation", () => {
-  it.each(["个人画像与档案", "系统与模型设置", "长期记忆中枢"])("closes the popover before opening %s", (label) => {
-    const account = vi.fn(), settings = vi.fn(), navigate = vi.fn();
-    const props = { ...baseProps, onOpenAccount: account, onOpenSettings: settings, onNavigate: navigate };
+  it.each(["系统与模型设置", "长期记忆中枢"])("closes the popover before opening %s", (label) => {
+    const settings = vi.fn(), navigate = vi.fn();
+    const props = { ...baseProps, onOpenSettings: settings, onNavigate: navigate };
     const profileRoot = (tree: unknown): Tree => {
       let found: Tree | undefined;
       walk(tree, (element) => {
@@ -157,7 +157,6 @@ describe("profile menu navigation", () => {
     (button?.props?.onClick as () => void)();
     harness.index = 0;
     expect(profileRoot(ReferenceWorkspacePreview(props)).props?.open).toBe(false);
-    if (label === "个人画像与档案") expect(account).toHaveBeenCalledOnce();
     if (label === "系统与模型设置") expect(settings).toHaveBeenCalledOnce();
     if (label === "长期记忆中枢") expect(navigate).toHaveBeenCalledWith("memory");
   });

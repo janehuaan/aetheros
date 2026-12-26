@@ -8,8 +8,10 @@
 @import "./styles/workspace.css";
 @import "./styles/git.css";
 @import "./styles/themes.css";
+@import "./styles/ambient.css";
 @import "./styles/personal-assistant.css";
 @import "./styles/controls.css";
+@import "./styles/agent-surface.css";
 @import "./styles/message-workbench.css";
 
 /* AetherOS Dynamic Island Overlay Mode — Pure Transparency & Zero Nesting */

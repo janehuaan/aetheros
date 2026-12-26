@@ -620,28 +620,40 @@ export function ConversationMinimapRail({
 		const feedEl = feedRef.current;
 		if (!feedEl || turns.length < 3) return;
 
+		// One querySelector + getBoundingClientRect per turn per scroll event: a 600-turn
+		// conversation made every scroll tick walk the whole feed. Throttle to a frame and
+		// skip the walk entirely while the rail is closed.
+		let frame = 0;
 		const updateActive = () => {
-			const feedRect = feedEl.getBoundingClientRect();
-			const anchorY = feedRect.top + feedRect.height * 0.3;
-			let bestKey = turns[0]?.key ?? null;
-			let bestDist = Infinity;
-			for (const turn of turns) {
-				const node = feedEl.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(turn.key)}"]`);
-				if (!node) continue;
-				const rect = node.getBoundingClientRect();
-				const dist = Math.abs(rect.top - anchorY);
-				if (dist < bestDist) {
-					bestDist = dist;
-					bestKey = turn.key;
+			if (frame) return;
+			frame = window.requestAnimationFrame(() => {
+				frame = 0;
+				if (!open) return;
+				const feedRect = feedEl.getBoundingClientRect();
+				const anchorY = feedRect.top + feedRect.height * 0.3;
+				let bestKey = turns[0]?.key ?? null;
+				let bestDist = Infinity;
+				for (const turn of turns) {
+					const node = feedEl.querySelector<HTMLElement>(`[data-turn-key="${CSS.escape(turn.key)}"]`);
+					if (!node) continue;
+					const rect = node.getBoundingClientRect();
+					const dist = Math.abs(rect.top - anchorY);
+					if (dist < bestDist) {
+						bestDist = dist;
+						bestKey = turn.key;
+					}
 				}
-			}
-			setActiveKey(bestKey);
+				setActiveKey(bestKey);
+			});
 		};
 
 		updateActive();
 		feedEl.addEventListener("scroll", updateActive, { passive: true });
-		return () => feedEl.removeEventListener("scroll", updateActive);
-	}, [feedRef, turns]);
+		return () => {
+			feedEl.removeEventListener("scroll", updateActive);
+			if (frame) window.cancelAnimationFrame(frame);
+		};
+	}, [feedRef, turns, open]);
 
 	if (turns.length < 3) return null;
 

@@ -110,6 +110,7 @@ export type SecurityPrincipalContract = z.infer<typeof SecurityPrincipalSchema>;
 export const ActionAuthorizationRequestSchema = z.object({
 	mandateId: UuidSchema, capability: CapabilitySchema, action: z.string().min(1),
 	resource: z.string().min(1), argumentsDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+	targetContentHash: z.string().regex(/^[a-f0-9]{64}$/i).nullable().optional(),
 }).strict();
 
 export const MandateSchema = z.object({
@@ -132,6 +133,11 @@ export const ActionAuthorizationStateSchema = z.enum(["pending", "authorized", "
 export const ActionAuthorizationSchema = z.object({
 	id: UuidSchema, mandateId: UuidSchema, grantId: UuidSchema.nullable(), capability: CapabilitySchema,
 	action: z.string().min(1), resource: z.string().min(1), argumentsDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+	// Approval evidence: the target's pre-write hash, the rollback mirror, and the
+	// one-time consumption marker. Nullable because most actions carry none of them.
+	targetContentHash: z.string().regex(/^[a-f0-9]{64}$/i).nullable().optional(),
+	snapshotPath: z.string().nullable().optional(),
+	consumedAt: TimestampSchema.nullable().optional(),
 	state: ActionAuthorizationStateSchema,
 	decisionReason: z.string(), policyRevision: RevisionSchema, requestedAt: TimestampSchema,
 }).strict();

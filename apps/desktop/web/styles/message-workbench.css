@@ -1842,7 +1842,9 @@
 
 .ls-filmstrip-bar.is-header-embedded {
 	width: fit-content;
-	max-width: 100%;
+	/* Stay inside the header's center cell with breathing room on both sides —
+	   at 100% the bar's rounded edge touched the 舞台/记录 tabs. */
+	max-width: calc(100% - 24px);
 	min-width: 0;
 	height: 30px;
 	gap: 2px;
@@ -1851,6 +1853,8 @@
 	background: var(--bg-subtle);
 	border: 1px solid var(--border-subtle);
 	-webkit-app-region: no-drag;
+	/* Center within the center cell so it never drifts against either side. */
+	margin-inline: auto;
 }
 
 .ls-filmstrip-bar.is-header-embedded .ls-filmstrip-nav {
@@ -1863,6 +1867,19 @@
 	flex: 0 1 auto;
 	min-width: 0;
 	gap: 2px;
+}
+
+.ls-filmstrip-bar.is-header-embedded .ls-scene-pill {
+	display: inline-flex;
+	align-items: center;
+	min-width: 0;
+}
+
+/* Let the title span shrink inside the pill so the ellipsis actually renders
+   (the pill's max-width alone hard-clips without the "…"). */
+.ls-filmstrip-bar.is-header-embedded .ls-scene-title {
+	flex: 0 1 auto;
+	min-width: 0;
 }
 
 .ls-filmstrip-bar.is-header-embedded .ls-nav-arrow {
@@ -2209,6 +2226,9 @@
 	display: inline-flex;
 	align-items: center;
 	gap: 6px;
+	/* A long section title used to wrap this row into two ragged lines; cap and ellipsis keep the
+	   tab row to a single predictable height. The full title is still in the tab's tooltip. */
+	max-width: 260px;
 	padding: 4px 10px;
 	border-radius: var(--radius-pill);
 	border: 1px solid var(--border);
@@ -2218,6 +2238,12 @@
 	font-weight: 550;
 	cursor: pointer;
 	transition: all 130ms ease;
+}
+
+.ls-beat-tab > span:not(.ls-beat-idx):not(.ls-beat-spark) {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .ls-beat-tab:hover {
@@ -2244,6 +2270,25 @@
 
 .ls-centerpiece-body {
 	animation: ls-beat-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Model output tends to end sections with stacked `---` separators; at default margins that reads
+   as a large blank gap between the content and the beat footer. Keep the separators legible but
+   quiet, and drop the trailing one entirely — it separates nothing. */
+.ls-centerpiece-body hr {
+	margin: 10px 0;
+	border: 0;
+	border-top: 1px solid var(--border-subtle);
+}
+
+.ls-centerpiece-body > :last-child,
+.ls-centerpiece-body hr:last-of-type {
+	margin-bottom: 0;
+}
+
+.ls-centerpiece-body hr + hr,
+.ls-centerpiece-body hr + p:has(+ hr) {
+	display: none;
 }
 
 @keyframes ls-beat-enter {

@@ -94,3 +94,46 @@ describe("tech-feed-ops", () => {
 		expect(result.partialError).toContain("Hugging Face Papers: timeout");
 	});
 });
+
+describe("lab news and agent repositories", () => {
+	beforeEach(() => resetTechFeedCache());
+
+	it("parses RSS items and keeps lab, GitHub, and paper kinds apart", async () => {
+		const fetchJson = async (url) => {
+			if (url.includes("hn.algolia")) return { hits: [] };
+			if (url.includes("daily_papers")) return [];
+			if (url.includes("api.github.com")) {
+				return {
+					items: [{
+						full_name: "acme/agent-runtime",
+						html_url: "https://github.com/acme/agent-runtime",
+						description: "A multi-agent orchestration runtime",
+						stargazers_count: 3200,
+						language: "TypeScript",
+						pushed_at: "2026-12-23T08:00:00Z",
+					}],
+				};
+			}
+			throw new Error(`unexpected json url ${url}`);
+		};
+		const fetchText = async (url) => {
+			if (!url.includes("openai.com")) return "";
+			return `<?xml version="1.0"?><rss><channel><item>
+				<title>OpenAI announces a new agent API</title>
+				<link>https://openai.com/index/agent-api</link>
+				<pubDate>Tue, 23 Dec 2026 07:00:00 GMT</pubDate>
+				<description>Build agents with tools and guardrails.</description>
+			</item></channel></rss>`;
+		};
+
+		const feed = await getTechFeed({ fetchJson, fetchText, limit: 50 });
+		const lab = feed.items.find((item) => item.company === "OpenAI");
+		expect(lab?.kind).toBe("news");
+		expect(lab?.url).toBe("https://openai.com/index/agent-api");
+		const repo = feed.items.find((item) => item.kind === "repo");
+		expect(repo?.title).toBe("acme/agent-runtime");
+		expect(repo?.stars).toBe(3200);
+		expect(repo?.language).toBe("TypeScript");
+		expect(feed.items.some((item) => item.kind === "paper")).toBe(false);
+	});
+});

@@ -36,6 +36,8 @@ export type TurnCallAudit = {
 	ttftMs: number | null;
 	/** Provider-reported total for this call, which includes TTFT. */
 	totalMs: number | null;
+	/** Daemon-repaired gap after the previous call in this turn (journal write, mandate, tool dispatch). */
+	preCallMs?: number;
 	input?: number;
 	cacheRead?: number;
 	cacheWrite?: number;
@@ -48,10 +50,12 @@ export type TurnCallAudit = {
  * Times the model calls of one turn.
  *
  * `turn_start` is emitted before the request goes out and `message_end` after the answer is fully
- * streamed, so the gap between them is the provider's own consumption, not daemon work.
+ * streamed, so the gap between them is the provider's own consumption, not daemon work. What the
+ * provider cannot explain is the gap *before* a call: time between the previous answer ending and
+ * the next request leaving. That is daemon-side work, and it is recorded as `preCallMs`.
  */
 export function createTurnCallTimer(): {
-	observe(event: Record<string, unknown>): void;
+	observe(event: Record<string, unknown>, observedAt?: number): void;
 	calls(): TurnCallAudit[];
 	flags(): Record<string, number>;
 	/** Epoch ms of the first model call, or undefined if the turn never reached the provider. */
@@ -60,18 +64,30 @@ export function createTurnCallTimer(): {
 	let currentStart: number | undefined;
 	let firstByteAt: number | undefined;
 	let firstCallAt: number | undefined;
+	let lastCallEndAt: number | undefined;
+	let preCallMs: number | undefined;
 	const collected: TurnCallAudit[] = [];
-	const flags = { retries: 0, stalledEvents: 0 };
+	const flags: { retries: number; stalledEvents: number; preCallMs?: number } = { retries: 0, stalledEvents: 0 };
 	return {
-		observe(event) {
+		observe(event, observedAt = Date.now()) {
 			switch (event.type) {
-				case "turn_start":
-					currentStart = Date.now();
-					firstCallAt ??= currentStart;
+				case "turn_start": {
+					// The gap this process owns starts when the previous answer finished, not when the
+					// turn started. Measuring from the turn's first call made every later call inherit the
+					// whole turn's non-provider time, so one slow step poisoned the rest.
+					const gap = lastCallEndAt === undefined ? undefined : observedAt - lastCallEndAt;
+					currentStart = observedAt;
+					firstCallAt ??= observedAt;
+					if (gap !== undefined && gap > 0) {
+						preCallMs = Math.round(gap);
+						flags.preCallMs = preCallMs;
+					}
 					break;
-				case "message_start":
+				}
 				case "message_update":
-					if (currentStart !== undefined) firstByteAt ??= Date.now();
+					// message_start is emitted locally before the provider streams anything;
+					// only an update proves the first content actually arrived.
+					if (currentStart !== undefined) firstByteAt ??= observedAt;
 					break;
 				case "auto_retry_start":
 					flags.retries += 1;
@@ -80,9 +96,12 @@ export function createTurnCallTimer(): {
 					const message = event.message as { role?: unknown; usage?: Record<string, number>; durationMs?: number; stopReason?: string } | undefined;
 					if (message?.role !== "assistant" || currentStart === undefined) return;
 					const usage = message.usage ?? {};
+					const totalMs = typeof message.durationMs === "number" ? message.durationMs : observedAt - currentStart;
+					const gapBeforeCall = preCallMs;
 					collected.push({
 						ttftMs: firstByteAt === undefined ? null : firstByteAt - currentStart,
-						totalMs: typeof message.durationMs === "number" ? message.durationMs : Date.now() - currentStart,
+						totalMs,
+						...(gapBeforeCall === undefined ? {} : { preCallMs: gapBeforeCall }),
 						...(typeof usage.input === "number" ? { input: usage.input } : {}),
 						...(typeof usage.cacheRead === "number" ? { cacheRead: usage.cacheRead } : {}),
 						...(typeof usage.cacheWrite === "number" ? { cacheWrite: usage.cacheWrite } : {}),
@@ -90,6 +109,7 @@ export function createTurnCallTimer(): {
 						...(typeof usage.reasoning === "number" ? { reasoning: usage.reasoning } : {}),
 						...(typeof message.stopReason === "string" ? { stopReason: message.stopReason } : {}),
 					});
+					lastCallEndAt = observedAt;
 					currentStart = undefined;
 					firstByteAt = undefined;
 					break;

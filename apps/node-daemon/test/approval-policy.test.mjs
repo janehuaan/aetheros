@@ -64,11 +64,14 @@ test("bypass allows ordinary host file access and remembered approvals remain wo
 		await settings.updateAppSettings({ jev: { defenseMode: "confirm_all" } });
 		assert.equal(await approval.tryAutomaticToolApproval(authorize(nextMandate, workspace), "later-chat"), undefined, "confirm-all overrides remembered tool grants");
 		await settings.updateAppSettings({ jev: { defenseMode: "bypass" } });
-		assert.equal(await approval.tryAutomaticToolApproval({ ...authorize(nextMandate, workspace), allowRemember: false, riskScore: 0.95 }, "later-chat"), undefined);
+		assert.equal(await approval.tryAutomaticToolApproval({ ...authorize(nextMandate, workspace), allowRemember: false, riskScore: 0.95, requiresUserConfirmation: true }, "later-chat"), undefined);
+		assert.equal(await approval.tryAutomaticToolApproval({ ...authorize(nextMandate, workspace), riskScore: 0.95 }, "later-chat"), true, "bypass auto-approves non-destructive actions regardless of their heuristic risk score");
 		assert.equal(security.listCapabilitySecurityRecords().actions.find((action) => action.id === next.authorizationId).state, "approved");
 		const otherMandate = await security.beginExecutionMandate({ cwd: otherWorkspace, source: "other-run", objective: "other", codingMode: true });
 		const other = authorize(otherMandate, otherWorkspace);
-		assert.equal(await approval.tryAutomaticToolApproval(other, "other-chat"), undefined);
+		assert.equal(await approval.tryAutomaticToolApproval(other, "other-chat"), true, "bypass does not prompt for unremembered non-destructive actions");
+		assert.equal(await approval.tryAutomaticToolApproval({ ...authorize(otherMandate, otherWorkspace), riskScore: 0.95, requiresUserConfirmation: true }, "other-chat"), undefined, "explicit computer-risk checks still wait for user confirmation");
+		await settings.updateAppSettings({ jev: { defenseMode: "strict" } });
 		for (const riskScore of [0, 0.2, 0.599999, 0.6]) assert.equal(await approval.tryAutomaticToolApproval({ ...authorize(otherMandate, otherWorkspace), riskScore }, "other-chat"), true, `risk ${riskScore} is low`);
 		for (const riskScore of [0.600001, 0.7, 1, Number.NaN, -1, 60]) assert.equal(await approval.tryAutomaticToolApproval({ ...authorize(otherMandate, otherWorkspace), riskScore }, "other-chat"), undefined);
 		const revokedAction = authorize(nextMandate, workspace);

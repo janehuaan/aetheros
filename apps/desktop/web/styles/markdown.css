@@ -86,7 +86,11 @@
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
 	overflow: hidden;
-	background: #14171f;
+	/* Theme-aware surface: a fixed dark box looked invisible in dark theme
+	   (it blended into the dark message bubble) and the hardcoded text could
+	   be overridden by inline elements. Both themes now get an explicit,
+	   high-contrast surface + text pair. */
+	background: var(--code-bg, #14171f);
 	box-shadow: var(--shadow-soft);
 }
 
@@ -196,8 +200,14 @@
 	font-family: var(--mono, "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace);
 	font-size: 12.5px;
 	line-height: 1.65;
-	color: #f1f5f9;
+	color: var(--code-text, #f1f5f9);
 	overflow-x: auto;
+}
+
+/* The text lives in .md-code-line-text; pin the color there too so an
+   inline element can never leave it inheriting a theme-blending color. */
+.md-code-line-text {
+	color: var(--code-text, #f1f5f9);
 }
 
 .md-code-block .md-code::-webkit-scrollbar {
@@ -236,7 +246,7 @@
 	padding-right: 14px;
 	text-align: right;
 	user-select: none;
-	color: rgba(148, 163, 184, 0.42);
+	color: var(--code-ln, rgba(148, 163, 184, 0.55));
 	font-size: 11px;
 }
 .md-code-line-text {
@@ -401,11 +411,14 @@
 }
 
 [data-theme="dark"] .md-code-block {
-	background: rgba(22, 27, 34, 0.65);
-	backdrop-filter: blur(24px);
-	-webkit-backdrop-filter: blur(24px);
-	border: none;
-	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+	/* Dark theme: darker than the bubble (#14171b) so the surface reads as a
+	   distinct panel, not a hole in the message. */
+	--code-bg: #0b0f14;
+	--code-text: #e6edf3;
+	--code-ln: rgba(148, 163, 184, 0.6);
+	background: var(--code-bg);
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
 }
 
 [data-theme="dark"] .md-code-header {
@@ -429,8 +442,8 @@
 
 [data-theme="dark"] .md-code-block .md-code,
 [data-theme="dark"] .md-code {
-	color: #e6edf3;
-	background: rgba(20, 26, 38, 0.55);
+	color: var(--code-text);
+	background: transparent;
 	border: none;
 	box-shadow: none;
 }

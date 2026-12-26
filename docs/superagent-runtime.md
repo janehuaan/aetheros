@@ -52,20 +52,20 @@ Effects 与领域状态在同一 SQLite 事务产生，generation 防止旧尝�
 
 ## 接入 GitHub
 
-配置文件是 `~/.aether/agent/superagent.json`。下面是针对本地 OpenPI 工作目录的配置示例；请将仓库名、bot 登录名和允许的 actor 改为实际 GitHub 配置，再重启 daemon。
+配置文件是 `~/.aether/agent/superagent.json`。下面是针对本地 AetherOS 工作目录的配置示例；请将仓库名、bot 登录名和允许的 actor 改为实际 GitHub 配置，再重启 daemon。
 
 ```json
 {
   "bind": "127.0.0.1:8766",
   "github": [{
-    "id": "openpi",
-    "repository": "janehuaan/OpenPI",
-    "cwd": "/Users/huaan/openpi-next",
+    "id": "aether",
+    "repository": "janehuaan/aetheros",
+    "cwd": "/Users/huaan/aetheros",
     "botLogin": "aether",
     "secretEnv": "AETHER_SUPERAGENT_GITHUB_SECRET",
     "policyRevision": 1,
     "policy": {
-      "source": "github:janehuaan/OpenPI",
+      "source": "github:janehuaan/aetheros",
       "allowedActors": ["janehuaan"],
       "trustedBots": [],
       "acceptMode": "off",
@@ -78,7 +78,7 @@ Effects 与领域状态在同一 SQLite 事务产生，generation 防止旧尝�
 
 把与 GitHub webhook 相同的 secret 放入 daemon 启动环境的 `AETHER_SUPERAGENT_GITHUB_SECRET`。配置只保存环境变量名。默认不启用 HTTP 入口；远程 GitHub 需要用户自己的 HTTPS 反向代理转发至本机端口。
 
-入口是 `POST /superagent/github/openpi`。支持 `issues.opened`、`issue_comment.created`、PR 的 `opened` / `reopened` / `synchronize` / `ready_for_review` / `closed`、`pull_request_review.submitted`，以及 `check_run.completed` 和 `workflow_run.completed`。GitHub App/Webhook 订阅需勾选 Issues、Issue comments、Pull requests、Pull request reviews、Check runs、Workflow runs。请求必须有 `X-Hub-Signature-256`、`X-GitHub-Delivery` 和 `X-GitHub-Event`。
+入口是 `POST /superagent/github/aether`。支持 `issues.opened`、`issue_comment.created`、PR 的 `opened` / `reopened` / `synchronize` / `ready_for_review` / `closed`、`pull_request_review.submitted`，以及 `check_run.completed` 和 `workflow_run.completed`。GitHub App/Webhook 订阅需勾选 Issues、Issue comments、Pull requests、Pull request reviews、Check runs、Workflow runs。请求必须有 `X-Hub-Signature-256`、`X-GitHub-Delivery` 和 `X-GitHub-Event`。
 
 PR 和 review 事件归到仓库内的 `owner/repo#<number>` 线程；CI 事件尽量关联到 PR，找不到 PR 时按提交 SHA 归档。CI 结果默认只是来源事实：将对应 bot 加到 `trustedBots` 并配置 `acceptMode: "observe"` 与规则后，匹配事件会被持久化为观察记录，不会启动 worker。若要让 CI 自动派生任务，bot 必须被允许且事件正文显式提及 bot；建议先维持 `observe`，避免一次失败的 CI 直接触发代码修改。
 
@@ -93,7 +93,7 @@ PR 和 review 事件归到仓库内的 `owner/repo#<number>` 线程；CI 事件�
 ```json
 {
   "eventType": "git_uncommitted",
-  "cwd": "/Users/huaan/openpi-next",
+  "cwd": "/Users/huaan/aetheros",
   "cooldownSecs": 300,
   "policyRevision": 1,
   "policy": {

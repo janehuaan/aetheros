@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { assertNodeWritesEnabled, dataDir, instancesPath } from "./paths.js";
 import type { SessionInfo } from "./protocol.js";
+import { trimLaneHistory } from "./agent/history-trim.js";
 
 const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 
@@ -179,6 +180,10 @@ type JournalCacheEntry = {
 	entries: Record<string, unknown>[];
 	/** Trailing bytes of an unterminated final line; completed on the next append. */
 	partial: string;
+	/** Leaf the next entry must attach to, folded from the parsed entries as they are appended. */
+	activeLeafId: string | null;
+	/** Active branch resolution for the cached entries, so polling does not rebuild the maps. */
+	activeBranch: ActiveBranchResolution | null;
 };
 
 const journalCache = new Map<string, JournalCacheEntry>();
@@ -195,6 +200,26 @@ function rememberJournal(path: string, entry: JournalCacheEntry): Record<string,
 	return entry.entries;
 }
 
+/**
+ * Fold newly appended entries into the active leaf.
+ *
+ * The full resolver walks every entry and rebuilds maps; an append-only journal only needs the
+ * last id-bearing entry, with `branch_head` moving the leaf back to its parent. Keeping this next
+ * to the incremental reader makes appending a message O(appended bytes) instead of O(history):
+ * the previous implementation re-read and re-parsed up to 8 MB for every checkpointed message.
+ */
+function leafAfter(previous: string | null, entries: readonly Record<string, unknown>[]): string | null {
+	let leaf = previous;
+	for (const entry of entries) {
+		if (entry.type === "branch_head") {
+			leaf = typeof entry.parentId === "string" && entry.parentId ? entry.parentId : null;
+		} else if (typeof entry.id === "string" && entry.id) {
+			leaf = entry.id;
+		}
+	}
+	return leaf;
+}
+
 function parseCompleteLines(text: string): { entries: Record<string, unknown>[]; partial: string } {
 	const newline = text.lastIndexOf("\n");
 	if (newline < 0) return { entries: [], partial: text };
@@ -208,38 +233,77 @@ function parseCompleteLines(text: string): { entries: Record<string, unknown>[];
 }
 
 async function readJournalEntries(path: string): Promise<Record<string, unknown>[]> {
+	return (await readJournalWithBranch(path)).entries;
+}
+
+/**
+ * Read the entries together with their active-branch resolution.
+ *
+ * The desktop polls `get_conversation` every few seconds, and each poll used to re-walk every
+ * entry to rebuild the id/parent maps. The resolution is a pure function of the parsed entries,
+ * so it is stored next to the entry cache: an unchanged file serves the same resolution without
+ * touching the maps, and only appends (which already pay for parsing) recompute it.
+ */
+async function readJournalWithBranch(path: string): Promise<{ entries: Record<string, unknown>[]; branch: ActiveBranchResolution }> {
 	let stats: { size: number; mtimeMs: number };
-	try { stats = await stat(path); } catch { journalCache.delete(path); return []; }
+	try { stats = await stat(path); } catch { journalCache.delete(path); return { entries: [], branch: resolveActiveBranchFromEntries([]) }; }
 	const cached = journalCache.get(path);
 	if (cached && cached.size === stats.size && cached.mtimeMs === stats.mtimeMs) {
-		// Touch the key so it is not evicted ahead of colder journals.
-		return rememberJournal(path, cached);
+		if (cached.activeBranch) return rememberJournalBranch(path, cached, { entries: cached.entries, branch: cached.activeBranch });
 	}
 	if (cached && stats.size > cached.size && stats.size - cached.windowStart <= MAX_TAIL_BYTES) {
 		const file = await open(path, "r");
 		try {
-			const buffer = Buffer.alloc(stats.size - cached.size);
-			await file.read(buffer, 0, buffer.length, cached.size);
-			const appended = cached.partial + buffer.toString("utf8");
-			const parsed = parseCompleteLines(appended);
-			return rememberJournal(path, {
-				size: stats.size,
-				mtimeMs: stats.mtimeMs,
-				windowStart: cached.windowStart,
-				entries: [...cached.entries, ...parsed.entries],
-				partial: parsed.partial,
-			});
+			const length = stats.size - cached.size;
+			const buffer = Buffer.alloc(length);
+			let offset = 0;
+			while (offset < length) {
+				const { bytesRead } = await file.read(buffer, offset, length - offset, cached.size + offset);
+				if (bytesRead <= 0) break;
+				offset += bytesRead;
+			}
+			if (offset === length) {
+				const appended = cached.partial + buffer.toString("utf8");
+				const parsed = parseCompleteLines(appended);
+				const entries = [...cached.entries, ...parsed.entries];
+				return rememberJournalBranch(path, {
+					size: stats.size,
+					mtimeMs: stats.mtimeMs,
+					windowStart: cached.windowStart,
+					entries,
+					partial: parsed.partial,
+					activeLeafId: leafAfter(cached.activeLeafId, parsed.entries),
+					activeBranch: null,
+				}, { entries, branch: resolveActiveBranchFromEntries(entries) });
+			}
+			// A short read means the file changed under us; drop the cache and re-read fully.
+			journalCache.delete(path);
 		} finally { await file.close(); }
 	}
 	const text = await readTail(path);
 	const parsed = parseCompleteLines(text);
-	return rememberJournal(path, {
+	const entries = parsed.entries;
+	const after = await stat(path).catch(() => undefined);
+	if (!after || after.size !== stats.size || after.mtimeMs !== stats.mtimeMs) {
+		// Appended while reading: caching the old size against newer content would replay those bytes.
+		return { entries, branch: resolveActiveBranchFromEntries(entries) };
+	}
+	return rememberJournalBranch(path, {
 		size: stats.size,
 		mtimeMs: stats.mtimeMs,
 		windowStart: Math.max(0, stats.size - MAX_TAIL_BYTES),
-		entries: parsed.entries,
+		entries,
 		partial: parsed.partial,
-	});
+		activeLeafId: leafAfter(null, parsed.entries),
+		activeBranch: null,
+	}, { entries, branch: resolveActiveBranchFromEntries(entries) });
+}
+
+function rememberJournalBranch(path: string, entry: JournalCacheEntry, value: { entries: Record<string, unknown>[]; branch: ActiveBranchResolution }): { entries: Record<string, unknown>[]; branch: ActiveBranchResolution } {
+	journalCache.delete(path);
+	entry.activeBranch = value.branch;
+	journalCache.set(path, entry);
+	return value;
 }
 
 /** Drop a session's cached parse (test hooks and explicit invalidation). */
@@ -458,24 +522,84 @@ export async function forkJournalAtEntry(
 export async function readAgentHistory(sessionId: string): Promise<AgentMessage[]> {
 	const path = await findJournal(sessionId);
 	if (!path) return [];
-	const { activeEntries } = resolveActiveBranchFromEntries(await readJournalEntries(path));
+	const { allEntries, activeEntries } = (await readJournalWithBranch(path)).branch;
+	const timeline = repairTimelineCutByMetadata(allEntries, activeEntries);
 	const messages: AgentMessage[] = [];
 	let compaction: { summary: string; droppedUserTurns: number } | undefined;
-	for (const entry of activeEntries) {
+	let trimBudget: number | undefined;
+	for (const entry of timeline) {
 		if (entry.type === "compaction" && typeof entry.summary === "string" && typeof entry.droppedUserTurns === "number") {
 			compaction = { summary: entry.summary, droppedUserTurns: Math.max(0, Math.trunc(entry.droppedUserTurns)) };
+			trimBudget = undefined;
+			continue;
+		}
+		// A trim always belongs to the compaction before it; a newer compaction invalidates it.
+		if (entry.type === "compaction_trim" && typeof entry.budgetChars === "number" && entry.budgetChars > 0) {
+			trimBudget = entry.budgetChars;
 			continue;
 		}
 		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
 		const message = entry.message as Record<string, unknown>;
 		if (["user", "assistant", "toolResult"].includes(String(message.role))) messages.push(message as AgentMessage);
 	}
+	const compacted = applyCompactionSummary(messages, compaction);
+	return trimBudget ? trimLaneHistory(compacted, { maxChars: trimBudget }).history : compacted;
+}
+
+/** Entry types that describe the session rather than advance the conversation. */
+const METADATA_ENTRY_TYPES = new Set(["model_change", "thinking_level_change", "session_info", "compaction_trim"]);
+
+/**
+ * Re-attach a branch that a metadata entry cut in two.
+ *
+ * Model and thinking changes used to be appended with no parent, which made them a new root: the next
+ * message attached to them and every earlier message fell off the active branch, so the agent kept
+ * answering with an empty history after each model switch. Journals written before that fix still
+ * start a branch with such a root. When the message right before it belongs to another root of the
+ * same journal, the two are one conversation — joining them restores what the switch was meant to
+ * observe, and de-duplicates the journal's own log of those earlier messages.
+ *
+ * The join only happens when the preceding message was never part of the active chain, so a genuine
+ * fork is left alone.
+ */
+function repairTimelineCutByMetadata(
+	allEntries: Record<string, unknown>[],
+	activeEntries: Record<string, unknown>[],
+): Record<string, unknown>[] {
+	const root = activeEntries[0];
+	if (!root) return activeEntries;
+	// Older entries omit `parentId` entirely instead of writing null, so both count as a root.
+	const isRoot = root.parentId === null || root.parentId === undefined;
+	if (!isRoot || !METADATA_ENTRY_TYPES.has(String(root.type))) return activeEntries;
+	const rootIndex = allEntries.indexOf(root);
+	if (rootIndex <= 0) return activeEntries;
+	const onActiveChain = new Set(activeEntries);
+	const orphanMessage = allEntries.slice(0, rootIndex).reverse()
+		.find((entry) => entry.type === "message" && !onActiveChain.has(entry));
+	if (!orphanMessage) return activeEntries;
+	const seen = new Set<string>();
+	return allEntries.slice(0, rootIndex + 1).filter((entry) => {
+		if (entry === root) return true;
+		if (entry.type !== "message") return false;
+		const id = typeof entry.id === "string" ? entry.id : undefined;
+		if (id) {
+			if (seen.has(id)) return false;
+			seen.add(id);
+		}
+		return true;
+	});
+}
+
+function applyCompactionSummary(
+	messages: AgentMessage[],
+	compaction: { summary: string; droppedUserTurns: number } | undefined,
+): AgentMessage[] {
 	if (!compaction || compaction.droppedUserTurns === 0) return dropUnidentifiableToolExchanges(messages);
 	let userTurns = 0;
 	const split = messages.findIndex((message) => {
 		if (message.role !== "user") return false;
 		userTurns += 1;
-		return userTurns > compaction!.droppedUserTurns;
+		return userTurns > compaction.droppedUserTurns;
 	});
 	const kept = split < 0 ? [] : messages.slice(split);
 	const summary: AgentMessage = {
@@ -500,6 +624,26 @@ export async function appendCompaction(sessionId: string, summary: string, dropp
 	await appendFile(path, `${JSON.stringify({ type: "compaction", id: randomBytes(4).toString("hex"), parentId, timestamp: new Date().toISOString(), summary, droppedUserTurns })}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
+/**
+ * Persist the mechanical trim that closes the gap a summary could not.
+ *
+ * The summary drops whole user turns, which leaves a tool-heavy session far above budget: one
+ * compaction wrote 617k chars over a 167k threshold and the next turn compacted again, forever.
+ * The diet that fixes it only lived in the turn's memory, so the journal handed the same megabytes
+ * back on the next read. Recording the budget makes `readAgentHistory` reproduce the same view.
+ */
+export async function appendCompactionTrim(sessionId: string, budgetChars: number): Promise<void> {
+	assertNodeWritesEnabled();
+	if (!Number.isFinite(budgetChars) || budgetChars <= 0) return;
+	const path = (await findJournal(sessionId)) ?? journalPath(sessionId);
+	if (!(await findJournal(sessionId))) await mkdir(join(dataDir, "sessions"), { recursive: true, mode: 0o700 });
+	let parentId: string | null = null;
+	try {
+		parentId = getActiveLeafIdFromText(await readTail(path));
+	} catch (error) { if (!isMissingFile(error)) throw error; }
+	await appendFile(path, `${JSON.stringify({ type: "compaction_trim", id: randomBytes(4).toString("hex"), parentId, timestamp: new Date().toISOString(), budgetChars: Math.round(budgetChars) })}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
 export async function getSessionEvents(sessionId: string, limit = 20): Promise<Record<string, unknown>[]> {
 	if (!sessionId.trim()) return [];
 	const path = await findJournal(sessionId);
@@ -509,6 +653,8 @@ export async function getSessionEvents(sessionId: string, limit = 20): Promise<R
 	for (const [seq, line] of (await readTail(path)).split(/\r?\n/).entries()) {
 		const entry = parseLine(line);
 		if (!entry) continue;
+		// Trim bookkeeping carries no conversational content; it would render as an empty row.
+		if (entry.type === "compaction_trim") continue;
 		const message = entry.message && typeof entry.message === "object" ? entry.message as Record<string, unknown> : undefined;
 		const parts: string[] = [];
 		if (Array.isArray(message?.content)) for (const part of message.content) {
@@ -534,7 +680,7 @@ export async function deleteAgentHistory(sessionId: string): Promise<void> {
 	for (const provider of await readdir(root).catch(() => [])) {
 		const directory = join(root, provider);
 		for (const name of await readdir(directory).catch(() => [])) {
-			if (name.endsWith(".jsonl") && name.includes(sessionId)) await rm(join(directory, name), { force: true });
+			if (name.endsWith(".jsonl") && name.slice(0, -".jsonl".length) === sessionId) await rm(join(directory, name), { force: true });
 		}
 	}
 }
@@ -558,23 +704,51 @@ async function appendAgentMessageEntry(sessionId: string, message: AgentMessage)
 	const existingPath = await findJournal(sessionId);
 	const path = existingPath ?? journalPath(sessionId);
 	if (!existingPath) await mkdir(join(dataDir, "sessions"), { recursive: true, mode: 0o700 });
-	let parentId: string | null = null;
-	try {
-		parentId = getActiveLeafIdFromText(await readTail(path));
-	} catch (error) {
-		if (!isMissingFile(error)) throw error;
-	}
-	const id = randomBytes(4).toString("hex");
+	const id = randomBytes(8).toString("hex");
 	const now = Date.now();
 	const entry = {
 		type: "message",
 		id,
-		parentId,
+		parentId: await readActiveLeafId(path),
 		timestamp: new Date(now).toISOString(),
 		message: { ...message, timestamp: typeof message.timestamp === "number" ? message.timestamp : now },
 	};
 	await appendFile(path, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
 	return id;
+}
+
+/**
+ * Current leaf of the session's message chain, or null for an empty or missing journal.
+ *
+ * Metadata entries (model or thinking changes) do not carry a parent of their own, so without
+ * this they would open a new root and every later message would attach to that orphan instead of
+ * the real conversation — which silently dropped the whole transcript from the branch the model reads.
+ */
+export async function readActiveLeafId(path: string): Promise<string | null> {
+	// Serve from the incremental parse instead of re-reading and re-parsing the journal tail.
+	// This runs once per checkpointed message, so the old O(history) read dominated long turns.
+	await readJournalEntries(path);
+	return journalCache.get(path)?.activeLeafId ?? null;
+}
+
+/**
+ * Append an entry that does not itself advance the conversation (model or thinking changes).
+ * It is recorded with the current leaf as its parent so that it stays an observation on the active
+ * branch rather than becoming a competing root.
+ */
+export async function appendJournalMetadata(sessionId: string, entry: Record<string, unknown>): Promise<void> {
+	if (!/^[A-Za-z0-9._-]{1,128}$/.test(sessionId)) throw new Error("invalid session id");
+	assertNodeWritesEnabled();
+	const existingPath = await findJournal(sessionId);
+	const path = existingPath ?? journalPath(sessionId);
+	await mkdir(join(dataDir, "sessions"), { recursive: true, mode: 0o700 });
+	const record = {
+		...entry,
+		id: randomBytes(8).toString("hex"),
+		parentId: await readActiveLeafId(path),
+		timestamp: new Date().toISOString(),
+	};
+	await appendFile(path, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 function isMissingFile(error: unknown): boolean {
@@ -587,8 +761,13 @@ async function readTail(path: string): Promise<string> {
 		const { size } = await file.stat();
 		const start = Math.max(0, size - MAX_TAIL_BYTES);
 		const buffer = Buffer.alloc(size - start);
-		await file.read(buffer, 0, buffer.length, start);
-		let text = buffer.toString("utf8");
+		let offset = 0;
+		while (offset < buffer.length) {
+			const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, start + offset);
+			if (bytesRead <= 0) break;
+			offset += bytesRead;
+		}
+		let text = buffer.subarray(0, offset).toString("utf8");
 		if (start > 0) {
 			const firstNewline = text.indexOf("\n");
 			text = firstNewline < 0 ? "" : text.slice(firstNewline + 1);
@@ -623,9 +802,9 @@ function parseLine(line: string): Record<string, unknown> | undefined {
 export async function getConversation(sessionId: string, sinceEntryId?: string): Promise<Record<string, unknown>> {
 	if (!sessionId.trim()) throw new Error("Missing instanceId");
 	const journalPath = await findJournal(sessionId);
-	const { allEntries, activeEntries, hasBranching, allMessageIds } = resolveActiveBranchFromEntries(
-		journalPath ? await readJournalEntries(journalPath) : [],
-	);
+	const { allEntries, activeEntries, hasBranching, allMessageIds } = journalPath
+		? (await readJournalWithBranch(journalPath)).branch
+		: resolveActiveBranchFromEntries([]);
 	const messageEntries: Array<{ id: string; message: Record<string, unknown> }> = [];
 	let model: Record<string, unknown> | null = null;
 	let thinkingLevel = "medium";

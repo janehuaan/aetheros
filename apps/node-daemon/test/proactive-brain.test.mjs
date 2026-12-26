@@ -125,7 +125,7 @@ describe("proactive-brain privacy, parsing, and fallback nudges", () => {
 			triggerKind: "browser_dwell",
 			context: {
 				appName: "Google Chrome",
-				browserUrl: "https://github.com/org/openpi/pull/99",
+				browserUrl: "https://github.com/org/aether/pull/99",
 				browserTitle: "Add proactive observer",
 			},
 		});

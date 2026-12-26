@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Archive OpenPI's one-shot machinery sessions (task runs and subagents) so they
+# Archive AetherOS's one-shot machinery sessions (task runs and subagents) so they
 # stop appearing as projects and stop being rescanned on every daemon start.
 #
 # The daemon now skips these prefixes and `delete_session` removes the journal,

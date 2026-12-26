@@ -3,6 +3,7 @@ import { desktopApi } from "../../../../../api";
 import { AppAuthSection } from "./app-auth-section";
 import type {
 	ConversationCapabilities,
+	McpConnectorAudit,
 	McpServerFormConfig,
 	McpServerProbeResult,
 	McpServerSummary,
@@ -120,6 +121,9 @@ export function McpSettings({
 	const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 	const [error, setError] = useState<string>();
 	const [authNotice, setAuthNotice] = useState<string>();
+	const [auditing, setAuditing] = useState(false);
+	const [audit, setAudit] = useState<McpConnectorAudit | null>(null);
+	const [auditOpen, setAuditOpen] = useState(false);
 
 	useEffect(() => setSnapshot(capabilities), [capabilities]);
 
@@ -289,6 +293,22 @@ export function McpSettings({
 		}
 	}
 
+	async function handleAudit() {
+		setAuditing(true);
+		setError(undefined);
+		try {
+			const result = await desktopApi.auditMcpConnectors(instanceId);
+			setAudit(result);
+			setAuditOpen(true);
+			const latest = await desktopApi.getConversationCapabilities(instanceId);
+			applyCapabilities(latest);
+		} catch (caught) {
+			setError(caught instanceof Error ? caught.message : String(caught));
+		} finally {
+			setAuditing(false);
+		}
+	}
+
 	async function handleProbe(serverName: string) {
 		setProbingServer(serverName);
 		setError(undefined);
@@ -354,8 +374,18 @@ export function McpSettings({
 					</div>
 				</div>
 				<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-					<button type="button" className="button secondary" disabled={busy} onClick={() => void refresh()}>
+					<button type="button" className="button secondary" disabled={busy || auditing} onClick={() => void refresh()}>
 						<RefreshCw size={14} className={busy ? "spin" : ""} />刷新状态
+					</button>
+					<button
+						type="button"
+						className="button secondary"
+						disabled={busy || auditing || disabled}
+						onClick={() => void handleAudit()}
+						title="逐个启动并实际调用一次每个服务，报告启动耗时、工具数和错误"
+					>
+						{auditing ? <RefreshCw size={14} className="spin" /> : <CheckCircle2 size={14} />}
+						<span>{auditing ? "体检中..." : "一键体检"}</span>
 					</button>
 					{authNotice && <span style={{ fontSize: 12, color: "var(--text-secondary)", alignSelf: "center" }}>{authNotice}</span>}
 					{onOpenMarketplace && (
@@ -374,6 +404,79 @@ export function McpSettings({
 
 			<div className="settings-section-card-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
 				<AppAuthSection />
+
+				{/* Connectors audit report */}
+				{audit && auditOpen && (
+					<div
+						style={{
+							padding: 14,
+							borderRadius: 10,
+							background: "var(--bg-muted)",
+							border: "1px solid var(--border)",
+							display: "flex",
+							flexDirection: "column",
+							gap: 10,
+						}}
+					>
+						<div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+							<strong style={{ fontSize: 13 }}>
+								连接器体检报告 ·{" "}
+								{new Date(audit.auditAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}
+							</strong>
+							<div style={{ display: "flex", gap: 8 }}>
+								<span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+									{audit.summary.connected}/{audit.summary.total} 可用 ·{" "}
+									{audit.summary.warmFromPool} 来自连接池
+								</span>
+								<button type="button" className="icon-button quiet" onClick={() => setAuditOpen(false)}>
+									<X size={14} />
+								</button>
+							</div>
+						</div>
+						<table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
+							<thead>
+								<tr style={{ color: "var(--text-secondary)", textAlign: "left" }}>
+									<th style={{ padding: "4px 8px" }}>服务</th>
+									<th style={{ padding: "4px 8px" }}>状态</th>
+									<th style={{ padding: "4px 8px" }}>工具数</th>
+									<th style={{ padding: "4px 8px" }}>耗时</th>
+									<th style={{ padding: "4px 8px" }}>真实调用</th>
+									<th style={{ padding: "4px 8px" }}>错误</th>
+								</tr>
+							</thead>
+							<tbody>
+								{audit.servers.map((server) => (
+									<tr key={server.name} style={{ borderTop: "1px solid var(--border-subtle)" }}>
+										<td style={{ padding: "4px 8px", fontWeight: 600 }}>{server.name}</td>
+										<td style={{ padding: "4px 8px" }}>
+											<span style={{ color: server.status === "connected" ? "#22c55e" : server.status === "error" ? "#ef4444" : "var(--text-secondary)" }}>
+												{STATUS_LABELS[server.status] ?? server.status}
+											</span>
+										</td>
+										<td style={{ padding: "4px 8px" }}>{server.toolCount}</td>
+										<td style={{ padding: "4px 8px", fontFamily: "var(--font-mono)" }}>{server.latencyMs}ms</td>
+										<td style={{ padding: "4px 8px" }}>
+											{server.probe ? (
+												<span style={{ color: server.probe.ok ? "#22c55e" : "#ef4444" }}>
+													{server.probe.tool} · {server.probe.ok ? "成功" : "失败"} · {server.probe.ms}ms
+												</span>
+											) : server.status === "connected" ? "未探测" : "—"}
+										</td>
+										<td style={{ padding: "4px 8px", color: "var(--danger)", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>
+											{server.probe?.error ?? server.error ?? ""}
+										</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+						{audit.pool.cooldowns.length > 0 && (
+							<p style={{ fontSize: 11, color: "var(--text-tertiary)", margin: 0 }}>
+								失败冷却中（{audit.pool.cooldowns.length}）：{audit.pool.cooldowns.map((c) => c.key.split("\0").at(-1)).join("、")}
+							</p>
+						)}
+					</div>
+				)}
+
 				{/* Structured Visual Create / Edit Form */}
 				{editor && (
 					<div

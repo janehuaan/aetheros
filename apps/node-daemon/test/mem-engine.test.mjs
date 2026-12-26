@@ -131,7 +131,7 @@ describe("Native Mem Engine (Mem0 Reconciliation + Bi-Temporal Graph + Sleep Con
 			expect(graphHit.linkedMemoryIds).toContain(projectMemId);
 
 			// Context Builder injects <untrusted_memory> graph relations AND recalls linked memory
-			const builtContext = contextBuilder.buildRuntimeContext(isolated, "AetherOS 底层依赖是什么");
+			const builtContext = await contextBuilder.buildRuntimeContextAsync(isolated, "AetherOS 底层依赖是什么");
 			expect(builtContext).toContain("AetherOS —[使用SDK]→ Pi SDK 1.6.1");
 
 			// Verify Ebbinghaus access_count reinforcement happened on recall!

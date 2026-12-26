@@ -1,7 +1,9 @@
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { chmod, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { assertNodeWritesEnabled, dataDir, databasePath } from "./paths.js";
+import { closeConversationTraceDatabase } from "./conversation-trace-ops.js";
 
 const MEMORY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS memory_access (
@@ -587,13 +589,104 @@ const NODE_MIGRATIONS: NodeMigration[] = [{
 			CREATE INDEX IF NOT EXISTS idx_capability_grants_inherited ON capability_grants(inherited_from_grant_id);
 			`);
 	},
+}, {
+	version: 25,
+	name: "memory-schema-v2",
+	apply(db) {
+		ensureColumn(db, "memory_entries", "importance", "REAL NOT NULL DEFAULT 0.5");
+		ensureColumn(db, "memory_entries", "confidence", "REAL NOT NULL DEFAULT 0.5");
+		ensureColumn(db, "memory_entries", "access_count", "INTEGER NOT NULL DEFAULT 0");
+		ensureColumn(db, "memory_entries", "last_accessed_at", "TEXT");
+		ensureColumn(db, "memory_entries", "expires_at", "TEXT");
+		ensureColumn(db, "memory_entries", "superseded_by", "TEXT");
+		ensureColumn(db, "personal_memories", "superseded_by", "TEXT");
+		db.exec(`CREATE TABLE IF NOT EXISTS summary_vectors (
+			path TEXT PRIMARY KEY, version TEXT NOT NULL, model TEXT NOT NULL, vector BLOB NOT NULL
+		);
+		CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(memory_id UNINDEXED, kind UNINDEXED, content, tokenize='unicode61');
+		CREATE TRIGGER IF NOT EXISTS memory_fts_entries_ai AFTER INSERT ON memory_entries BEGIN
+			INSERT INTO memory_fts(memory_id, kind, content)
+			VALUES (NEW.id, 'entry', COALESCE(NEW.key, '') || ' ' || NEW.value || ' ' || COALESCE(NEW.body, ''));
+		END;
+		CREATE TRIGGER IF NOT EXISTS memory_fts_entries_au AFTER UPDATE OF key, value, body ON memory_entries BEGIN
+			DELETE FROM memory_fts WHERE memory_id = OLD.id AND kind = 'entry';
+			INSERT INTO memory_fts(memory_id, kind, content)
+			VALUES (NEW.id, 'entry', COALESCE(NEW.key, '') || ' ' || NEW.value || ' ' || COALESCE(NEW.body, ''));
+		END;
+		CREATE TRIGGER IF NOT EXISTS memory_fts_entries_ad AFTER DELETE ON memory_entries BEGIN
+			DELETE FROM memory_fts WHERE memory_id = OLD.id AND kind = 'entry';
+		END;
+		CREATE TRIGGER IF NOT EXISTS memory_fts_personal_ai AFTER INSERT ON personal_memories BEGIN
+			INSERT INTO memory_fts(memory_id, kind, content) VALUES (NEW.id, 'personal', NEW.content);
+		END;
+		CREATE TRIGGER IF NOT EXISTS memory_fts_personal_au AFTER UPDATE OF content ON personal_memories BEGIN
+			DELETE FROM memory_fts WHERE memory_id = OLD.id AND kind = 'personal';
+			INSERT INTO memory_fts(memory_id, kind, content) VALUES (NEW.id, 'personal', NEW.content);
+		END;
+		CREATE TRIGGER IF NOT EXISTS memory_fts_personal_ad AFTER DELETE ON personal_memories BEGIN
+			DELETE FROM memory_fts WHERE memory_id = OLD.id AND kind = 'personal';
+		END;
+		`);
+		db.exec(`INSERT INTO memory_fts(memory_id, kind, content)
+			SELECT id, 'entry', COALESCE(key, '') || ' ' || value || ' ' || COALESCE(body, '') FROM memory_entries;
+		INSERT INTO memory_fts(memory_id, kind, content)
+			SELECT id, 'personal', content FROM personal_memories;
+		`);
+		db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_entries_expires ON memory_entries(expires_at);
+		CREATE INDEX IF NOT EXISTS idx_memory_entries_last_accessed ON memory_entries(last_accessed_at);
+		CREATE INDEX IF NOT EXISTS idx_personal_memories_expires ON personal_memories(expires_at);
+		CREATE INDEX IF NOT EXISTS idx_personal_memories_last_accessed ON personal_memories(last_accessed_at);
+		`);
+	},
+}, {
+	version: 26,
+	name: "file_approval_content_snapshot",
+	apply(db) {
+		ensureColumn(db, "action_authorizations", "target_content_hash", "TEXT");
+		ensureColumn(db, "action_authorizations", "snapshot_path", "TEXT");
+	},
+}, {
+	version: 27,
+	name: "approval_consumption_and_remember_ttl",
+	apply(db) {
+		ensureColumn(db, "action_authorizations", "consumed_at", "TEXT");
+		ensureColumn(db, "remembered_tool_approvals", "expires_at", "TEXT");
+	},
+}, {
+	version: 28,
+	name: "durable_approval_inbox",
+	apply(db) {
+		// Human decisions outlive the turn that asked for them: the card must be
+		// renderable after a UI reconnect or a daemon restart, and an approved
+		// decision must be consumable once by the resumed turn.
+		ensureColumn(db, "security_approval_requests", "prompt", "TEXT");
+		ensureColumn(db, "security_approval_requests", "arguments_json", "TEXT");
+		ensureColumn(db, "security_approval_requests", "reasons_json", "TEXT");
+		ensureColumn(db, "security_approval_requests", "resume_payload_json", "TEXT");
+		db.exec("CREATE INDEX IF NOT EXISTS idx_security_approval_session ON security_approval_requests(session_id, state, requested_at DESC)");
+	},
+}, {
+	version: 29,
+	name: "approval_resume_reusable",
+	apply(db) {
+		// Only an approval decided after its waiting turn was gone may be reused by a
+		// resumed turn; a normal in-turn approval stays single-use for that exact call.
+		ensureColumn(db, "security_approval_requests", "resume_reusable", "INTEGER NOT NULL DEFAULT 0");
+	},
 }];
 
 /** Create the legacy-compatible SQLite schema before daemon workers touch storage. */
 export async function initializeNodeDatabase(): Promise<void> {
+	// Migrations may replace the file (or a test may recreate the directory); never keep writing
+	// through a connection that points at the previous inode.
+	closeConversationTraceDatabase();
 	assertNodeWritesEnabled();
-	await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
+	const dataDirectory = dirname(databasePath);
+	await mkdir(dataDirectory, { recursive: true, mode: 0o700 });
+	// Existing installs may predate the private mode; the database holds conversations and memory.
+	await chmod(dataDirectory, 0o700).catch(() => undefined);
 	const db = new DatabaseSync(databasePath);
+	await chmod(databasePath, 0o600).catch(() => undefined);
 	try {
 		db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
 		// A migration may rebuild a table that other tables reference, so enforcement stays off
@@ -647,9 +740,28 @@ export interface MaintenancePruneReport {
 	conversationTraces: number;
 	approvalRequests: number;
 	actionAuthorizations: number;
+	approvalSnapshots: number;
+	worldObservations: number;
 	memoryEvolutionLog: number;
 	totalDeleted: number;
 	vacuumed: boolean;
+}
+
+/**
+ * Remove rollback mirrors whose authorization row no longer exists. Snapshot
+ * retention follows the authorization itself, so the directories cannot grow
+ * forever or outlive the audit record that explains them.
+ */
+function pruneApprovalSnapshots(liveAuthorizationIds: ReadonlySet<string>): number {
+	const root = join(dataDir, "file-snapshots");
+	if (!existsSync(root)) return 0;
+	let removed = 0;
+	for (const entry of readdirSync(root)) {
+		if (liveAuthorizationIds.has(entry)) continue;
+		try { rmSync(join(root, entry), { recursive: true, force: true }); removed += 1; }
+		catch { /* a mirror locked by another writer is retried on the next maintenance pass */ }
+	}
+	return removed;
 }
 
 /**
@@ -691,6 +803,7 @@ export function pruneMaintenanceTables(options: {
 		let approvalRequests = 0;
 		let actionAuthorizations = 0;
 		let memoryEvolutionLog = 0;
+		let worldObservations = 0;
 		try {
 			securityAudit = Number(
 				db.prepare(`
@@ -762,17 +875,38 @@ export function pruneMaintenanceTables(options: {
 				`).run(evolutionMax).changes ?? 0,
 			);
 
+			// High-frequency sensors otherwise grow this table without bound (~1.2 KB per
+			// observation, tens of thousands per week). Keep the newest 5,000 per source.
+			worldObservations = Number(
+				db.prepare(`
+					DELETE FROM world_observations WHERE id IN (
+						SELECT id FROM (
+							SELECT id, ROW_NUMBER() OVER (PARTITION BY source ORDER BY observed_at DESC, id DESC) AS rowNumber
+							FROM world_observations
+						) WHERE rowNumber > 5000
+					)
+					AND id NOT IN (SELECT observation_id FROM world_attribute_projection
+						UNION SELECT observation_id FROM world_relations
+						UNION SELECT observation_id FROM world_relation_projection)
+					AND id NOT IN (SELECT evidence_observation_id FROM world_identity_links WHERE evidence_observation_id IS NOT NULL)
+				`).run().changes ?? 0,
+			);
+
 			db.exec("COMMIT");
 		} catch (error) {
 			db.exec("ROLLBACK");
 			throw error;
 		}
+		const approvalSnapshots = pruneApprovalSnapshots(new Set(
+			(db.prepare("SELECT id FROM action_authorizations").all() as Array<{ id: string }>).map((row) => row.id),
+		));
 		const totalDeleted =
 			securityAudit +
 			deliveredOutbox +
 			conversationTraces +
 			approvalRequests +
 			actionAuthorizations +
+			worldObservations +
 			memoryEvolutionLog;
 		if (totalDeleted > 0) {
 			try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* best-effort checkpoint */ }
@@ -795,6 +929,8 @@ export function pruneMaintenanceTables(options: {
 			conversationTraces,
 			approvalRequests,
 			actionAuthorizations,
+			approvalSnapshots,
+			worldObservations,
 			memoryEvolutionLog,
 			totalDeleted,
 			vacuumed,

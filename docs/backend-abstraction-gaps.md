@@ -42,7 +42,7 @@
 - 修复：`TurnPolicy.personal_directive` + `runtime_overlay()` / `pi_system_prompt()` 双注入（pi 走 spawn-time `--append-system-prompt`，不进用户轮）。
 - 钉住：`backend::tests::overlay_carries_runtime_facts_persona_personal_and_skills`。
 - 运行时验证：临时 bin 调 `runtime_overlay()`，codex/pi 两个 kind 的 overlay 均含
-  `Sakurana` 与 `[OpenPI Personal Memory Context]`，且不含用户原话。
+  `Sakurana` 与 `[AetherOS Personal Memory Context]`，且不含用户原话。
 
 ### A3. journal 交接摘要：三套预算、三套通道、三套触发条件
 - codex：`CODEX_DIGEST_BUDGET` + `thread/start` 的 `developerInstructions`（`codex:257-268`）
@@ -342,8 +342,8 @@
 用户已经"发送"了的消息。
 
 要做的（次序即语义）：
-1. 入队即落盘（数据目录 sidecar，跟随 `OPENPI_DIR`/`OPENPI_DB_PATH` 隔离，别碰
-   `~/.openpi` 以外的实例）；
+1. 入队即落盘（数据目录 sidecar，跟随 `AETHER_DIR`/`AETHER_DB_PATH` 隔离，别碰
+   `~/.aether` 以外的实例）；
 2. **交给引擎时**才删条目 —— 不能等轮次结束再删，否则半途崩溃会重跑一条引擎可能已经开始的轮次；
 3. 启动时按原顺序 drain，真的把它跑起来，而不是只在日志里说一声"曾有 N 条"；
 4. 文件损坏/版本不符不许拦住启动（`error!` + 隔离或丢弃，绝不 panic）；
@@ -352,7 +352,7 @@
 
 **✅ 已闭环 2026-10-29**（daemon 的 `follow_up_store` 模块）：
 - sidecar 是数据库旁边的 `follow-ups.json`，解析顺序与 daemon 其它状态一致
-  （`OPENPI_DB_PATH` 优先，否则 `OPENPI_DIR`/`~/.openpi`），所以隔离冒烟各写各的；
+  （`AETHER_DB_PATH` 优先，否则 `AETHER_DIR`/`~/.aether`），所以隔离冒烟各写各的；
   入队即写（临时文件 + rename），只有启动时读。
 - 删除时机在**交给引擎前一步**（`drain_follow_up` 里 `start_turn` 之前），理由是半途崩溃
   不能重跑一条引擎可能已经开始的轮次；起不来（没进引擎）的会**重新排回队首并写回磁盘**；
@@ -384,9 +384,9 @@
 
 ### D5. 装 daemon 时实测到：**两个 daemon 同时活着，一个守着已死的 socket**（2026-10-29）
 
-装这一轮新二进制之前，`ps` 里有两个 `openpi-daemon`（一个是 app 在 1h21m 前
-spawn 的 658，另一个是 40 分钟后由别的东西带显式 `OPENPI_SOCKET_PATH` 起的 9391），
-**两个都在自己的 fd 表里持有 `~/.openpi/openpi.sock`**，而 `health` 只回答 9391。
+装这一轮新二进制之前，`ps` 里有两个 `aether-daemon`（一个是 app 在 1h21m 前
+spawn 的 658，另一个是 40 分钟后由别的东西带显式 `AETHER_SOCKET_PATH` 起的 9391），
+**两个都在自己的 fd 表里持有 `~/.aether/aether.sock`**，而 `health` 只回答 9391。
 `kill 658` 之后它连着的 `pi --mode rpc` 子进程也随之消失 —— 说明它当时还攥着一个
 base 进程和一份 state。
 
@@ -407,14 +407,14 @@ base 进程和一份 state。
    取一把 `flock`（fd 级，进程死了内核自动放，没有 stale-lock 清理逻辑可以写错；锁文件**永不
    unlink**，否则下一个进程会在同一个路径造出新 inode 各锁各的）。锁键是**数据库路径**，
    所以搬走 DB 的隔离实例（`env -i` 冒烟、LAN 自测的 DB 副本）照样能开。
-   实测：拿装好的二进制、同一个 `~/.openpi`、只换一个 socket 路径再起一次 →
+   实测：拿装好的二进制、同一个 `~/.aether`、只换一个 socket 路径再起一次 →
    ```
-   ERROR another openpi-daemon (pid 44991) already holds /Users/huaan/.openpi/daemon.lock
+   ERROR another aether-daemon (pid 44991) already holds /Users/huaan/.aether/daemon.lock
          — refusing to run as a second instance on this data directory
    DUPLICATE_EXIT=1
    ```
 2. `scripts/install-daemon.sh` 不再只停"回答 health 的那个"：它扫一遍进程表里剩下的
-   `openpi-daemon`，用 fd 表判断归属（`ps -E` 在 Darwin 上根本不打印环境变量，所以"读不到环境"
+   `aether-daemon`，用 fd 表判断归属（`ps -E` 在 Darwin 上根本不打印环境变量，所以"读不到环境"
    绝不能被当成"是我的"），只清同一个数据目录的那些，隔离实例不碰。
 3. 测试：`tests/single_instance_test` 三个 —— 第二个实例带着持有者 pid 退出、不同数据目录
    两个都能服务、`kill -9` 之后锁不残留。
@@ -497,7 +497,7 @@ base 进程和一份 state。
    `turn/start` 失败，items 留在内存里，下一轮会**重复注入**同一份 overlay（内容幂等性弱）。
    这条属于 B 类「结构性问题」，清单没收录。
 4. **`sessions.json` 不存在是正常的**：session ↔ thread 绑定只有
-   `~/.openpi/backends/codex/threads.json`（`codex::bindings_path`）。曾按「文件缺失」排查过一轮。
+   `~/.aether/backends/codex/threads.json`（`codex::bindings_path`）。曾按「文件缺失」排查过一轮。
 
 ### 复核时的验证
 

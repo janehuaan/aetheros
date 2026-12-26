@@ -37,7 +37,7 @@ export type ClientRequest =
 	| { type: "rename_session"; id: string; sessionId: string; name: string }
 	| { type: "fork_session"; id: string; sourceSessionId: string; upToEntryId?: string; excludeTarget?: boolean; name?: string }
 	| { type: "update_session_workspace"; id: string; sessionId: string; cwd: string }
-	| { type: "subscribe"; id: string; sessionId: string }
+	| { type: "subscribe"; id: string; sessionId: string; sinceSeq?: number }
 	| { type: "unsubscribe"; id: string; sessionId: string }
 	| { type: "rpc"; id: string; sessionId: string; command: unknown }
 	| { type: "app"; id: string; op: unknown };
@@ -49,6 +49,8 @@ export type ServerResponse<T = unknown> =
 export type ServerEvent = {
 	type: "event";
 	sessionId: string;
+	/** Monotonic per-session cursor; clients resume with it after a reconnect. */
+	seq?: number;
 	event: unknown;
 };
 

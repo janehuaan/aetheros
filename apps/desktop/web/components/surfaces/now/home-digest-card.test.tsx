@@ -34,7 +34,7 @@ const digest: HomeDigest = {
 			kind: "github",
 			source: "GitHub",
 			title: "Review requested",
-			from: "huaan/openpi-next",
+			from: "huaan/aetheros",
 			url: "https://github.com/notifications",
 			at: new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
 			unread: false,
@@ -54,7 +54,7 @@ describe("home digest card", () => {
 		expect(html).toContain("Review requested");
 		expect(html).toContain("1</span>");
 		expect(html).toContain("邮件 · Notion · 5 分钟前");
-		expect(html).toContain("GitHub · huaan/openpi-next · 3 小时前");
+		expect(html).toContain("GitHub · huaan/aetheros · 3 小时前");
 	});
 
 	it("explains what is missing while empty", () => {

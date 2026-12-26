@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
+import { assertActionAuthorizationExecutable, authorizeAction, claimActionAuthorizationExecutable, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
 import { readSystemMemory, SYSTEM_MEMORY_RETENTION_MS } from "../system-memory.js";
 import { recordWorldObservation } from "../world-model-ops.js";
 
@@ -26,7 +26,7 @@ export function createSystemMemoryTools(cwd: string, mandateId: string | (() => 
 			if (!authorization.allowed) return { content: [{ type: "text", text: `System memory read denied: ${authorization.reason}` }], details: undefined, isError: true };
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "System memory read grant accepted");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 				const snapshot = await readSystemMemory(signal);
 				signal?.throwIfAborted();
 				assertActionAuthorizationExecutable(authorization.authorizationId);

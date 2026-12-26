@@ -1,10 +1,8 @@
 import { freemem, platform, totalmem } from "node:os";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
+import { execFileBounded } from "./bounded-io.js";
 import { SystemMemorySnapshotSchema, type SystemMemorySnapshot } from "./contracts.js";
 
 export const SYSTEM_MEMORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const execFile = promisify(execFileCallback);
 
 /** Read the same bounded host measurement for sensors and explicit Agent requests. */
 export async function readSystemMemory(signal?: AbortSignal): Promise<SystemMemorySnapshot> {
@@ -14,7 +12,7 @@ export async function readSystemMemory(signal?: AbortSignal): Promise<SystemMemo
 	let measurement: Pick<SystemMemorySnapshot, "totalBytes" | "freePercent" | "source"> = { totalBytes, freePercent, source: "os_memory" };
 	if (platform() === "darwin") {
 		try {
-			const result = await execFile("/usr/bin/memory_pressure", ["-Q"], { encoding: "utf8", timeout: 1500, maxBuffer: 16 * 1024, windowsHide: true, signal });
+			const result = await execFileBounded("/usr/bin/memory_pressure", ["-Q"], { timeout: 1500, maxBuffer: 16 * 1024, windowsHide: true, signal });
 			const total = /The system has\s+(\d+)\s*\(/i.exec(result.stdout);
 			const free = /System-wide memory free percentage:\s*([\d.]+)%/i.exec(result.stdout);
 			const reportedTotal = total ? Number(total[1]) : totalBytes;

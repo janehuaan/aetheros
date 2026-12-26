@@ -145,14 +145,31 @@ export function parseStageBeats(rawText: string): StageBeat[] {
 	return sections.map((sec, idx) => {
 		const md = sec.lines.join("\n").trim();
 		const bodyWithoutFirstHeading = sec.lines.slice(1).join("\n").trim() || md;
+		// The subtitle strip sits directly above the body that renders this same beat. When the
+		// spoken line is just the body's opening sentence, the user reads the same words twice in
+		// a row on screen — so fall back to the closing sentence, which is the takeaway instead
+		// of a repeat of what is about to be read.
+		const spoken = extractSpokenSubtitle(bodyWithoutFirstHeading);
+		const spokenStartsBody = spoken && normalizeForDup(md).startsWith(normalizeForDup(spoken));
+		const closingLine = extractSpokenSubtitle(closingSentences(bodyWithoutFirstHeading), 96) || sec.title;
 		return {
 			index: idx,
 			title: sec.title,
-			spokenLine: extractSpokenSubtitle(bodyWithoutFirstHeading) || sec.title,
+			spokenLine: spokenStartsBody ? closingLine : spoken || sec.title,
 			markdown: md,
 			hasRichBlock: /```(?:aether-widget|ui|widget|chart|metrics|choice|steps|cards|mermaid|html|svg)\b/i.test(md) || /\|.+\|\n\|[\s:-]+\|/.test(md),
 		};
 	});
+}
+
+function normalizeForDup(value: string): string {
+	return value.replace(/\s+/g, " ").trim().slice(0, 60);
+}
+
+/** The last one or two sentences of a section — usually where the conclusion lands. */
+function closingSentences(text: string): string {
+	const sentences = text.split(/(?<=[。！？!?])\s*/).filter((sentence) => sentence.trim().length > 0);
+	return sentences.slice(-2).join(" ");
 }
 
 function summarizeToolTarget(tool: RunningTool): string {

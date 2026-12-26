@@ -16,6 +16,28 @@ export const DEFAULT_PI_RUN_BUDGET: Readonly<Required<PiRunBudget>> = Object.fre
 	maxRepeatedToolCalls: 3,
 	maxOscillationCycles: 3,
 });
+/**
+ * Worker lanes (Auto-Pilot / evolution) run multi-step, file-heavy turns. The
+ * DEFAULT guard (15 tool calls / 30k tokens / 10 min) is for short interactive
+ * bursts; a review pass over this repo read 16 tool calls and burned 37.7k in one
+ * turn before being killed (two observed evolution-dispatch failures). The
+ * task-level budget still bounds the total, so these only raise the per-turn
+ * ceiling for worker lanes.
+ */
+export const WORKER_RUN_TOKENS = 120_000;
+
+export const WORKER_RUN_TOOL_CALLS = 240;
+export const WORKER_RUN_MS = 30 * 60_000;
+/** Base budget for worker lanes: the DEFAULT interactive caps (15 tool calls) are
+ *  for short bursts; file-heavy review passes need far more. The task-level
+ *  budget still bounds the total. */
+export const WORKER_BASE_BUDGET: Readonly<Required<PiRunBudget>> = Object.freeze({
+	maxToolCalls: WORKER_RUN_TOOL_CALLS,
+	maxTotalTokens: WORKER_RUN_TOKENS,
+	maxDurationMs: WORKER_RUN_MS,
+	maxRepeatedToolCalls: 3,
+	maxOscillationCycles: 3,
+});
 export const MAX_INTERACTIVE_TOOL_CALLS = 1000;
 /** Ceiling for one interactive turn: long agent work is normal, an eight-hour hang is not. */
 export const INTERACTIVE_RUN_MS = 6 * 60 * 60_000;

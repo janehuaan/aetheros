@@ -60,3 +60,28 @@ describe("attachment-only optimistic messages", () => {
 		expect(collapseDuplicateUserTurns([imageOnly, { ...imageOnly }])).toHaveLength(2);
 	});
 });
+
+describe("withOptimisticMessage match window", () => {
+	const optimistic = { role: "user" as const, content: "帮我看看这个项目", timestamp: 1000 };
+	const userMsg = (text: string, ts: number) => ({ role: "user" as const, content: text, timestamp: ts, entryId: `e-${ts}` });
+	const toolResult = (ts: number) => ({ role: "toolResult" as const, content: "ok", timestamp: ts, entryId: `t-${ts}` });
+
+	it("recognises the stored message even after a long tool exchange pushed it beyond the tail", () => {
+		// 一轮 agent 任务：用户消息之后跟了一长串工具结果和 assistant 调用，
+		// 用户消息早已不在「最后 4 条」里——旧实现会把它当成「还没落盘」，
+		// 把乐观副本再追加一次，屏幕上出现幻影消息盖在最新内容之后。
+		const messages = [
+			userMsg("之前的话题", 500),
+			userMsg("帮我看看这个项目", 1000),
+			...Array.from({ length: 10 }, (_, i) => toolResult(1100 + i)),
+		];
+		expect(withOptimisticMessage(messages, optimistic)).toEqual(messages);
+	});
+
+	it("still appends the optimistic copy when the journal genuinely lacks it", () => {
+		const messages = [userMsg("别的话题", 500)];
+		const merged = withOptimisticMessage(messages, optimistic);
+		expect(merged).toHaveLength(2);
+		expect(merged[1].content).toBe("帮我看看这个项目");
+	});
+});

@@ -97,6 +97,13 @@ export function parseModelReference(value: string, providers: AetherPiProvider[]
 		return provider.models.some((model) => model.id === modelId) ? [{ providerId: provider.providerId, modelId }] : [];
 	}).sort((left, right) => right.providerId.length - left.providerId.length);
 	if (exact.length > 0) return exact[0];
+	// A relay may expose upstream names such as `mistral/deepseek-v4-1`. Nothing matched the whole
+	// model id, so widen the provider side and narrow the model side until a provider claims it.
+	for (let index = value.indexOf("/"); index > 0; index = value.indexOf("/", index + 1)) {
+		const providerId = value.slice(0, index);
+		const modelId = value.slice(index + 1);
+		if (modelId && providers.some((candidate) => candidate.providerId === providerId)) return { providerId, modelId };
+	}
 	const slash = value.lastIndexOf("/");
 	return slash > 0 && slash < value.length - 1
 		? { providerId: value.slice(0, slash), modelId: value.slice(slash + 1) }

@@ -147,12 +147,20 @@ test("pruneMaintenanceTables trims stale audit/outbox/trace/auth rows while pres
 			db.close();
 		}
 
+		// Rollback mirrors follow their authorization: the pruned one is removed, the live one stays.
+		await mkdir(join(dataDir, "file-snapshots", "aa-old"), { recursive: true });
+		await writeFile(join(dataDir, "file-snapshots", "aa-old", "old.txt"), "old");
+		await mkdir(join(dataDir, "file-snapshots", "aa-active"), { recursive: true });
+		await writeFile(join(dataDir, "file-snapshots", "aa-active", "mirror.txt"), "live");
+
 		const report = database.pruneMaintenanceTables();
 		assert.equal(report.securityAudit, 1);
 		assert.equal(report.deliveredOutbox, 1);
 		assert.equal(report.conversationTraces, 1);
 		assert.equal(report.approvalRequests, 1);
 		assert.equal(report.actionAuthorizations, 1);
+		assert.equal(report.approvalSnapshots, 1);
+		assert.deepEqual((await readdir(join(dataDir, "file-snapshots"))).sort(), ["aa-active"]);
 
 		const verifyDb = new DatabaseSync(paths.databasePath, { readOnly: true });
 		try {

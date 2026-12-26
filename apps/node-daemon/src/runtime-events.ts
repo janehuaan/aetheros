@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { assertNodeWritesEnabled, databasePath } from "./paths.js";
 import { createSqliteUnitOfWork } from "./persistence.js";
 import { acknowledgeRuntimeOutbox, claimRuntimeOutbox, deferRuntimeOutbox } from "./world-model-ops.js";
+import { withDeadline } from "./bounded-io.js";
 
 export type RuntimeSignal<T = unknown> = {
 	kind: "signal";
@@ -187,7 +188,7 @@ export async function dispatchRuntimeOutboxOnce(emit: (event: RuntimeEvent) => v
 		let delivered = 0;
 		for (const event of events) {
 			try {
-				await deliverRuntimeEvent(event, emit);
+				await withDeadline(deliverRuntimeEvent(event, emit), 60_000, `runtime event ${event.id} delivery`);
 				if (acknowledgeRuntimeOutbox(event.id, "os-runtime-event-bus")) delivered += 1;
 			} catch (error) {
 				const exponent = Math.min(5, Math.max(0, event.attempts - 1));

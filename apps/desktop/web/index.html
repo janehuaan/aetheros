@@ -228,6 +228,12 @@
 				const isDark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
 				const effectiveMode = isDark ? "dark" : "light";
 				document.documentElement.setAttribute("data-theme", effectiveMode);
+				const isShellWindow = window.location.search.includes("window=island") ||
+					window.location.search.includes("window=pet") ||
+					window.location.search.includes("shell=mobile");
+				if (!isShellWindow && effectiveMode === "light" && localStorage.getItem("aether-surface") === "fog") {
+					document.documentElement.setAttribute("data-surface", "fog");
+				}
 				if (isDark) {
 					document.documentElement.classList.add("dark");
 					document.documentElement.classList.remove("light");

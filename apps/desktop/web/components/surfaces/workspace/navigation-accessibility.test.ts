@@ -109,15 +109,15 @@ describe("ungrouped conversations", () => {
 });
 
 describe("primary navigation keyboard accessibility", () => {
-	it("renders all seven navigation actions as native focusable buttons", () => {
+	it("renders all eight navigation actions as native focusable buttons", () => {
 		const html = nav("today");
-		expect(html.match(/<button type="button"/g)).toHaveLength(7);
+		expect(html.match(/<button type="button"/g)).toHaveLength(8);
 		expect(html).not.toContain('<div class="pa-nav-item');
 		expect(html).not.toContain('tabindex="-1"');
-		for (const label of ["今日", "对话", "目标", "项目", "记忆", "活动", "智能体"]) expect(html).toContain(label);
+		for (const label of ["今日", "对话", "目标", "项目", "记忆", "活动", "定时任务", "智能体"]) expect(html).toContain(label);
 	});
 
-	it.each(["today", "chat", "projects", "git"])("marks exactly one current page for %s", (view) => {
+	it.each(["today", "chat", "projects", "git", "tasks"])("marks exactly one current page for %s", (view) => {
 		expect(nav(view).match(/aria-current="page"/g)).toHaveLength(1);
 	});
 

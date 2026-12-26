@@ -71,9 +71,19 @@ describe("TaskDagFlow", () => {
 		}));
 		expect(html).toContain("任务触发");
 		expect(html).toContain("Agent 执行");
-		expect(html).toContain("整体运行状态：running");
+		expect(html).toContain("整体运行状态：运行中");
 		expect(html).toContain("运行回执");
 		expect(html).not.toContain("环境准备");
 		expect(html).not.toContain("凭据装载");
+	});
+
+	it("labels a command task as a local command run instead of an agent turn", () => {
+		const html = renderToStaticMarkup(createElement(TaskDagFlow, {
+			task: { ...task, steps: undefined, schedule: { kind: "cron", expression: "10 14 * * *", action: "command", command: "python3 check.py" } },
+			run: { ...run, status: "succeeded", finishedAt: "2026-11-06T00:01:00Z" },
+		}));
+		expect(html).toContain("命令执行");
+		expect(html).toContain("本地命令任务");
+		expect(html).toContain("整体运行状态：成功");
 	});
 });

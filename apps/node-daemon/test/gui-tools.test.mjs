@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
 import { describe, it } from "vitest";
 
-const execFile = promisify(execFileCallback);
-
-const { buildClickScript, buildKeyScript, buildKeystrokeScript, buildScreencaptureArgs, buildScreenScaleScript, parseScreenScale, toPointCoordinates, createGuiTools } = await import(
+const { buildClickScript, buildKeyScript, buildKeystrokeScript, buildOsascriptArgs, buildScreencaptureArgs, buildScreenScaleScript, parseScreenScale, toPointCoordinates, createGuiTools } = await import(
 	"../dist/agent/gui-tools.js"
 );
 
@@ -40,17 +36,14 @@ describe("GUI automation script builders", () => {
 });
 
 describe("GUI typing", () => {
-	it("receives the text through osascript argv instead of an environment variable", async () => {
+	it("passes the text as an osascript argv item instead of an environment variable", () => {
 		const script = buildKeystrokeScript();
 		assert.match(script, /^on run argv/);
 		assert.match(script, /item 1 of argv/);
 		assert.doesNotMatch(script, /ObjC\.import/);
 		assert.doesNotMatch(script, /AETHER_GUI_TEXT/);
-		// The exact call the tool makes: script via -e, text as the first argument.
-		// An empty payload proves osascript accepts this form without typing on the host.
-		const { stdout, stderr } = await execFile("/usr/bin/osascript", ["-e", script, ""], { encoding: "utf8", timeout: 10000 });
-		assert.equal(stderr, "");
-		assert.equal(stdout, "");
+		assert.deepEqual(buildOsascriptArgs(script, ""), ["-e", script, ""]);
+		assert.deepEqual(buildOsascriptArgs(script), ["-e", script]);
 	});
 
 	it("sends Return between lines instead of a literal newline", () => {

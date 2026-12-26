@@ -36,7 +36,7 @@ export type PiWorkerMessage =
 	| { id: string; type: "usage"; usage: unknown }
 	| { id: string; type: "mcp_state"; scope: string; digest: string; connectionId: string; state: { name: string; status: string; toolCount: number; toolNames: string[]; error?: string } }
 	| { id: string; type: "completed"; result: unknown }
-	| { id: string; type: "turn_completed"; result: unknown; historyLength: number }
+	| { id: string; type: "turn_completed"; result: unknown; historyLength: number; sessionReusable?: boolean }
 	| { id: string; type: "failed"; error: string };
 
 export type SignedPiWorkerMessage = PiWorkerMessage & { mac: string };
@@ -91,7 +91,7 @@ function isPiWorkerMessage(value: Record<string, unknown>): value is PiWorkerMes
 		case "usage": return id && "usage" in value;
 		case "mcp_state": return id && typeof value.scope === "string" && typeof value.digest === "string" && typeof value.connectionId === "string" && isRecord(value.state) && typeof value.state.name === "string" && typeof value.state.status === "string" && Number.isSafeInteger(value.state.toolCount) && Array.isArray(value.state.toolNames);
 		case "completed": return id && "result" in value;
-		case "turn_completed": return id && "result" in value && Number.isSafeInteger(value.historyLength) && Number(value.historyLength) >= 0;
+		case "turn_completed": return id && "result" in value && Number.isSafeInteger(value.historyLength) && Number(value.historyLength) >= 0 && (value.sessionReusable === undefined || typeof value.sessionReusable === "boolean");
 		case "failed": return id && typeof value.error === "string";
 		default: return false;
 	}

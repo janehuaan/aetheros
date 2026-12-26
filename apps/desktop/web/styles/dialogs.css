@@ -259,6 +259,67 @@
 	color: var(--text-secondary);
 	font-size: 12px;
 }
+.jev-risk-badge {
+	padding: 1px 8px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
+}
+.jev-risk-badge.high {
+	background: rgba(220, 38, 38, 0.18);
+	color: #f87171;
+}
+.jev-risk-badge.medium {
+	background: rgba(217, 119, 6, 0.18);
+	color: #fbbf24;
+}
+.jev-risk-badge.low {
+	background: rgba(22, 163, 74, 0.18);
+	color: #4ade80;
+}
+.jev-confirmation-insight {
+	margin: 10px 0;
+	font-size: 13px;
+	line-height: 1.5;
+}
+.jev-confirmation-label {
+	display: block;
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--text-secondary);
+	margin-bottom: 4px;
+	letter-spacing: 0.02em;
+}
+.jev-confirmation-insight ol {
+	margin: 0;
+	padding-left: 18px;
+}
+.jev-confirmation-paths {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+.jev-confirmation-paths code {
+	padding: 1px 6px;
+	border-radius: 6px;
+	background: var(--bg-elevated2, rgba(148, 163, 184, 0.14));
+	font-size: 12px;
+}
+.jev-confirmation-destructive {
+	margin: 10px 0;
+	padding: 8px 10px;
+	border: 1px solid rgba(220, 38, 38, 0.45);
+	border-radius: 10px;
+	background: rgba(220, 38, 38, 0.08);
+	font-size: 12px;
+}
+.jev-confirmation-destructive ul {
+	margin: 4px 0 0;
+	padding-left: 16px;
+}
+.jev-confirmation-destructive code {
+	word-break: break-all;
+}
 .jev-confirmation-card p,
 .jev-confirmation-card ul {
 	margin: 10px 0;
@@ -271,6 +332,12 @@
 	white-space: pre-wrap;
 	word-break: break-word;
 	font: 12px/1.5 var(--mono);
+}
+.jev-confirmation-diff {
+	margin: 6px 0 0;
+	padding: 8px 10px;
+	border-radius: 8px;
+	background: var(--bg-elevated2, rgba(148, 163, 184, 0.14));
 }
 .jev-confirmation-actions button {
 	min-height: 34px;

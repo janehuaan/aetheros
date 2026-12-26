@@ -10,6 +10,7 @@ import {
 	type WarmInteractivePiSessionHandle,
 } from "./pi.js";
 import { signPiWorkerMessage, verifyPiWorkerMessage, type PiWorkerMessage, type PiWorkerToolDescriptor } from "./pi-worker-protocol.js";
+import { disposeIsolatedPiExtensionHosts } from "./extension-host.js";
 import { installProviderStreamTrace } from "../provider-stream-trace.js";
 import { disposeSemanticEncoder, wasSemanticEncoderLoaded } from "../semantic-memory.js";
 import "./browser-tools.js";
@@ -36,6 +37,7 @@ async function cleanupWarmAndExit(code = 0): Promise<void> {
 	if (handle) {
 		await handle.dispose().catch(() => undefined);
 	}
+	disposeIsolatedPiExtensionHosts();
 	if (process.platform === "darwin" && wasSemanticEncoderLoaded()) {
 		await disposeSemanticEncoder().catch(() => undefined);
 		process.removeAllListeners("SIGTERM");
@@ -52,6 +54,7 @@ lines.on("close", () => {
 	if (handle) {
 		void handle.dispose().catch(() => undefined);
 	}
+	void disposeIsolatedPiExtensionHosts();
 	if (process.platform === "darwin" && wasSemanticEncoderLoaded()) {
 		void disposeSemanticEncoder().finally(() => {
 			process.removeAllListeners("SIGTERM");
@@ -145,30 +148,7 @@ async function start(message: Extract<PiWorkerMessage, { type: "start" }>): Prom
 
 	if (message.keepWarm) {
 		try {
-			const handle = await createWarmInteractivePiSession({
-				...options,
-				tools,
-				workerChild: true,
-				...callbacks,
-				onIdleEvent: (event) => send({ id: String(++nextId), type: "idle_event", event }),
-			});
-			warmSession = handle;
-			currentSession = handle.session;
-			const result = await handle.runTurn({
-				...options,
-				tools,
-				workerChild: true,
-				...callbacks,
-			});
-			if (handle.hasIsolatedExtensions) {
-				// Do not keep isolated third-party extension child processes idling between turns.
-				warmSession = undefined;
-				currentSession = undefined;
-				await handle.dispose().catch(() => undefined);
-				send({ id: String(++nextId), type: "completed", result });
-			} else {
-				send({ id: String(++nextId), type: "turn_completed", result, historyLength: result.historyLength });
-			}
+			await runWarmTurn(options, tools, false);
 		} catch (error) {
 			const handle = warmSession;
 			warmSession = undefined;
@@ -197,30 +177,61 @@ async function start(message: Extract<PiWorkerMessage, { type: "start" }>): Prom
 }
 
 async function runNextTurn(message: Extract<PiWorkerMessage, { type: "next_turn" }>): Promise<void> {
-	const handle = warmSession;
-	if (!handle) {
-		send({ id: String(++nextId), type: "failed", error: "Warm Pi session is no longer available" });
-		return;
-	}
 	const options = message.options as unknown as PiTurnOptions;
+	if (typeof options.cwd === "string" && options.cwd && !warmSession) {
+		try { process.chdir(options.cwd); } catch { /* keep the current cwd when the target is gone */ }
+	}
+	if (!sessionId) sessionId = options.uiSessionId ?? randomUUID();
 	controller = new AbortController();
-	const callbacks = buildTurnCallbacks(controller.signal);
+	const tools = buildProxyTools(message.tools);
 	try {
-		const result = await handle.runTurn({
-			...options,
-			tools: [],
-			workerChild: true,
-			...callbacks,
-		});
-		send({ id: String(++nextId), type: "turn_completed", result, historyLength: result.historyLength });
+		// A session with isolated extensions is disposed at the end of its turn, but the worker
+		// process (and its initialized extension hosts) stays alive, so the next turn rebuilds
+		// only the Pi session instead of every extension process.
+		await runWarmTurn(options, tools, warmSession !== undefined);
 	} catch (error) {
+		const handle = warmSession;
 		warmSession = undefined;
 		currentSession = undefined;
-		await handle.dispose().catch(() => undefined);
+		await handle?.dispose().catch(() => undefined);
 		send({ id: String(++nextId), type: "failed", error: error instanceof Error ? error.message : String(error) });
 	} finally {
 		clearTurnPendingRequests();
 	}
+}
+
+/**
+ * Run one turn on a warm session, creating the session when `reuse` is false.
+ * Isolated extensions force a fresh session per turn (their hooks capture the turn's mandate),
+ * so the session is dropped while the worker process — and its extension-host cache — persists.
+ */
+async function runWarmTurn(options: PiTurnOptions, tools: ToolDefinition[], reuse: boolean): Promise<void> {
+	const callbacks = buildTurnCallbacks(controller!.signal);
+	const existing = reuse ? warmSession : undefined;
+	const handle = existing ?? await createWarmInteractivePiSession({
+		...options,
+		tools,
+		workerChild: true,
+		...callbacks,
+		onIdleEvent: (event) => send({ id: String(++nextId), type: "idle_event", event }),
+	});
+	if (!existing) {
+		warmSession = handle;
+		currentSession = handle.session;
+	}
+	const result = await handle.runTurn({
+		...options,
+		tools: existing ? [] : tools,
+		workerChild: true,
+		...callbacks,
+	});
+	const sessionReusable = !handle.hasIsolatedExtensions;
+	if (!sessionReusable) {
+		warmSession = undefined;
+		currentSession = undefined;
+		await handle.dispose().catch(() => undefined);
+	}
+	send({ id: String(++nextId), type: "turn_completed", result, historyLength: result.historyLength, sessionReusable });
 }
 
 lines.on("line", async (line) => {

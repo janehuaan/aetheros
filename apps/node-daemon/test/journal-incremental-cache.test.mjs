@@ -63,6 +63,11 @@ test("conversation polling sees appends without reparsing, and survives a torn f
 		const history = await journal.readAgentHistory(sessionId);
 		assert.deepEqual(history.map((message) => message.role), ["user"]);
 		assert.equal(history[0].content[0].text, "after truncation");
+
+		// Every line torn (e.g. a crash mid-append) must read as an empty journal, not crash the turn.
+		const brokenSession = "broken-journal-session";
+		await writeFile(join(paths.dataDir, "sessions", `${brokenSession}.jsonl`), '{"type":"message","id":"half\nnot json at all\n', "utf8");
+		assert.deepEqual(await journal.readAgentHistory(brokenSession), []);
 	} finally {
 		delete process.env.AETHER_DIR;
 		await rm(isolated, { recursive: true, force: true });

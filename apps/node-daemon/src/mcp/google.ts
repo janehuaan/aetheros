@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { appAccessToken } from "../app-auth.js";
+import { fetchBounded } from "../bounded-io.js";
 
 /**
  * Google Workspace tools for OAuth-authorized apps (Calendar + Drive REST). Runs as a
@@ -21,7 +22,7 @@ const APP = appArg();
 
 async function api<T>(url: string, init: RequestInit = {}): Promise<T> {
 	const { token } = await appAccessToken(APP);
-	const response = await fetch(url, {
+	const response = await fetchBounded(url, {
 		...init,
 		headers: {
 			Authorization: `Bearer ${token.accessToken}`,
@@ -29,7 +30,7 @@ async function api<T>(url: string, init: RequestInit = {}): Promise<T> {
 			...(init.body ? { "Content-Type": "application/json" } : {}),
 			...(init.headers ?? {}),
 		},
-	});
+	}, 30_000);
 	const text = await response.text();
 	if (!response.ok) throw new Error(`${APP} API ${response.status}: ${text.slice(0, 400)}`);
 	return (text ? JSON.parse(text) : {}) as T;
@@ -116,7 +117,7 @@ async function readFile(input: { fileId: string }) {
 	const url = isDoc
 		? `https://www.googleapis.com/drive/v3/files/${input.fileId}/export?mimeType=text/plain`
 		: `https://www.googleapis.com/drive/v3/files/${input.fileId}?alt=media`;
-	const response = await fetch(url, { headers: { Authorization: `Bearer ${token.accessToken}` } });
+	const response = await fetchBounded(url, { headers: { Authorization: `Bearer ${token.accessToken}` } }, 30_000);
 	if (!response.ok) throw new Error(`Drive 读取失败 ${response.status}: ${(await response.text()).slice(0, 300)}`);
 	const text = await response.text();
 	return {

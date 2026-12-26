@@ -838,7 +838,9 @@ async function startCommandPreviewServer(cwd: string, command: string): Promise<
 		sseClients: new Set(),
 	};
 
-	const shell = process.env.SHELL || "/bin/zsh";
+	// SHELL is not exported everywhere (systemd units, CI); never fall back to a
+	// macOS-only path on another platform.
+	const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/sh");
 	const child = spawn(shell, ["-lc", trimmed], {
 		cwd,
 		detached: process.platform !== "win32",

@@ -1,4 +1,4 @@
--- OpenPI 云端账号数据同步 —— Supabase 建表 + RLS（第一期）
+-- AetherOS 云端账号数据同步 —— Supabase 建表 + RLS（第一期）
 -- 在目标 Supabase 项目的 SQL Editor 里整段执行一次即可（可重复执行）。
 --
 -- 设计要点：
@@ -75,7 +75,7 @@ end $$;
 -- ── 第二期：文件同步（记忆 memories/** + 技能 skills/** + 偏好 settings.json/app_settings.json） ──
 create table if not exists public.cloud_files (
   user_id    uuid        not null default auth.uid(),
-  path       text        not null,          -- 相对 ~/.openpi 的路径
+  path       text        not null,          -- 相对数据目录（默认 ~/.aether）的路径
   content    text        not null,
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,

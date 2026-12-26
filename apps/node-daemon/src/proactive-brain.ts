@@ -1,9 +1,7 @@
 import { sanitizeForegroundContext, sanitizeForegroundText, type SanitizedForegroundContext } from "./foreground-context.js";
-import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { open } from "node:fs/promises";
 import { extname } from "node:path";
-import { promisify } from "node:util";
 import { loadAetherPiModelConfig, type AetherPiModelConfig } from "./agent/model-config.js";
 import { completeWithAetherModel } from "./agent/pi-completion.js";
 import { fetch as networkFetch, ProxyAgent } from "undici";
@@ -14,8 +12,7 @@ import { listPersonalGoals, listPersonalMemories } from "./storage.js";
 import { queryMemoryGraph } from "./mem-engine.js";
 import { searchCachedVectors } from "./semantic-memory.js";
 import { getGitStatus } from "./workspace.js";
-
-const execFile = promisify(execFileCallback);
+import { execFileBounded } from "./bounded-io.js";
 
 export type ProactiveTriggerKind =
 	| "clipboard_error"
@@ -386,8 +383,7 @@ async function peekDownloadedFile(file?: { name: string; path: string; ext?: str
 			}
 		}
 		if (ext === ".pdf") {
-			const { stdout } = await execFile("pdftotext", ["-f", "1", "-l", "2", file.path, "-"], {
-				encoding: "utf8",
+			const { stdout } = await execFileBounded("pdftotext", ["-f", "1", "-l", "2", file.path, "-"], {
 				timeout: 1_200,
 				maxBuffer: 256 * 1024,
 			});

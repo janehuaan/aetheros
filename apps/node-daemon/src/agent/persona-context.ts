@@ -58,6 +58,21 @@ export function buildPersonaSection(profile: Record<string, unknown>): string {
 	].join("\n");
 }
 
+/**
+ * Lean mode keeps only what changes the greeting and voice: who you are, how you speak,
+ * and which language to answer in. Long preference fields stay out of the prompt.
+ */
+export function buildCompactPersonaSection(profile: Record<string, unknown>): string {
+	const lines: string[] = [];
+	const name = text(profile.assistantName);
+	if (name) lines.push(`- 你的名字：${name}`);
+	const tone = TONE_PRESETS[text(profile.tone)] ?? (text(profile.tone) === "custom" ? text(profile.customTonePrompt) : "");
+	if (tone) lines.push(`- 表达风格：${tone}`);
+	const language = LANGUAGE_NAMES[text(profile.responseLanguage)];
+	if (language) lines.push(`- 回复语言：${language}`);
+	return lines.join("\n");
+}
+
 /** Keep the persona section in sync on every agent start, including checkpoint/retry continuations. */
 export function createPersonaContextExtension(persona: string): ExtensionFactory {
 	return (pi) => {

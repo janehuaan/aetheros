@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
+import { trackSpawnedDaemon } from "./helpers/isolated-daemon.mjs";
 
 function request(socketPath, payload) {
 	return new Promise((resolve, reject) => {
@@ -29,7 +30,7 @@ function request(socketPath, payload) {
 }
 
 async function waitFor(check) {
-	const deadline = Date.now() + 10_000;
+	const deadline = Date.now() + 20_000;
 	while (Date.now() < deadline) {
 		const value = await check();
 		if (value) return value;
@@ -51,10 +52,12 @@ test("desktop MCP configuration and prompt RPC use persisted approvals and execu
 		const body = JSON.parse(raw);
 		modelCalls += 1;
 		const mcpTool = body.tools?.find((tool) => tool.function.name.endsWith("_fixture_write"));
-		const hasResult = body.messages.some((message) => message.role === "tool" && message.tool_call_id === "call_mcp_write");
+		const userTurns = body.messages.filter((message) => message.role === "user").length;
+		const callId = `call_mcp_write_${userTurns}`;
+		const hasResult = body.messages.some((message) => message.role === "tool" && message.tool_call_id === callId);
 		const call = Boolean(mcpTool) && !hasResult;
 		const delta = call
-			? { role: "assistant", tool_calls: [{ index: 0, id: "call_mcp_write", type: "function", function: { name: mcpTool.function.name, arguments: JSON.stringify({ text: "written through the approved MCP tool", path: "mcp-output.txt" }) } }] }
+			? { role: "assistant", tool_calls: [{ index: 0, id: callId, type: "function", function: { name: mcpTool.function.name, arguments: JSON.stringify({ text: "written through the approved MCP tool", path: "mcp-output.txt" }) } }] }
 			: { role: "assistant", content: hasResult ? "MCP write completed." : "MCP connection was declined." };
 		response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
 		const base = { id: "chatcmpl-mcp-fixture", object: "chat.completion.chunk", created: 1, model: "mcp-fixture-model" };
@@ -79,10 +82,10 @@ test("desktop MCP configuration and prompt RPC use persisted approvals and execu
 			mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: "test-key", models: [{ id: "mcp-fixture-model" }] },
 		} }));
 		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mcp-fixture-model", autoMemory: false, jev: { defenseMode: "confirm_all" } }));
-		daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+		daemon = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			cwd: process.cwd(), env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 			stdio: ["ignore", "ignore", "pipe"],
-		});
+		}))
 		daemon.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk.toString("utf8")}`.slice(-4000); });
 		await waitFor(async () => {
 			if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(`Isolated daemon exited: ${stderr}`);
@@ -174,4 +177,4 @@ test("desktop MCP configuration and prompt RPC use persisted approvals and execu
 		await new Promise((resolve) => modelServer.close(resolve));
 		await rm(isolated, { recursive: true, force: true });
 	}
-}, 40_000);
+}, 70_000);

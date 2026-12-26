@@ -95,6 +95,35 @@ describe("message scroll ownership", () => {
 		expect(viewport.scrollTop).toBe(100);
 	});
 
+	it("coalesces repeated pin requests into one write per frame", () => {
+		const { hook, viewport } = mount();
+		// Streamed text grows the content many times per second; each growth may ask to re-pin.
+		viewport.scrollHeight += 100;
+		hook.stickToBottom();
+		viewport.scrollHeight += 100;
+		hook.stickToBottom();
+		viewport.scrollHeight += 100;
+		hook.stickToBottom();
+		// Nothing is written before the frame; three requests collapse into one.
+		expect(viewport.scrollTop).toBe(600);
+		expect(frames.size).toBe(1);
+		flush();
+		// The single write lands on the final height rather than an intermediate one.
+		expect(viewport.scrollTop).toBe(900);
+	});
+
+	it("does not pin while the reader has scrolled away", () => {
+		const { hook, viewport } = mount();
+		hook.onWheel({ deltaY: -100 } as never);
+		viewport.scrollTop = 200;
+		viewport.scrollHeight += 300;
+		hook.stickToBottom();
+		flush();
+		// A pin request must respect the follow state and not schedule a frame at all.
+		expect(viewport.scrollTop).toBe(200);
+		expect(frames.size).toBe(0);
+	});
+
 	it("cancels a pending follow when the conversation unmounts", () => {
 		mount(); resize();
 		expect(frames.size).toBe(1);

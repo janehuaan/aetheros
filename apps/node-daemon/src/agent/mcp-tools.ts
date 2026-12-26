@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { mcpOAuthProvider } from "../mcp-oauth.js";
 import { ListRootsRequestSchema, type Tool, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, grantMandateCapability, registerMandateRevocationHandler, updateActionAuthorization } from "../authorization-ops.js";
+import { assertActionAuthorizationExecutable, authorizeAction, claimActionAuthorizationExecutable, digestActionArguments, grantMandateCapability, registerMandateRevocationHandler, updateActionAuthorization } from "../authorization-ops.js";
 import { describeMcpError, finishMcpServerState, readMcpConfiguration, setMcpServerState, type ConfiguredMcpServer, type McpServerState } from "../mcp-config.js";
 import { requestCapabilityApproval, type JevApprovalHandler } from "./capability-gateway.js";
 import { quote } from "shell-quote";
@@ -96,6 +96,31 @@ export async function disposeMcpPool(): Promise<void> {
 function toolName(server: ConfiguredMcpServer, tool: Tool): string {
 	const digest = createHash("sha256").update(`${server.digest}\0${tool.name}`).digest("hex").slice(0, 12);
 	return `mcp_${digest}_${server.config.name}_${tool.name}`.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 64);
+}
+
+/**
+ * A server's tool description often omits which parameters are actually required, and Pi's
+ * `tool_search` BM25 index ranks on description + property names, not on `required`. The model
+ * therefore guesses arguments and the first call fails validation. Append a concise
+ * "Requires …" line to the tool description so the first call carries the right args.
+ */
+function requiredParamsHint(tool: Tool): string {
+	const schema = tool.inputSchema as { required?: string[]; properties?: Record<string, { type?: string; enum?: unknown[] }> } | undefined;
+	const required = schema?.required;
+	if (!required?.length) return "no required parameters";
+	return required.map((name) => {
+		const prop = schema?.properties?.[name];
+		const type = prop?.type ?? "any";
+		const enumHint = Array.isArray(prop?.enum) && prop.enum.length > 0 ? ` (${prop.enum.join("|")})` : "";
+		return `${name}:${type}${enumHint}`;
+	}).join(", ");
+}
+
+function enrichMcpToolDescription(tool: Tool): string {
+	const base = tool.description?.trim() || `Call ${tool.name} on MCP server`;
+	const schema = tool.inputSchema as { required?: string[] } | undefined;
+	if (!schema?.required?.length) return base;
+	return `${base}\nRequires: ${requiredParamsHint(tool)}`;
 }
 
 function toolContent(result: CallToolResult) {
@@ -388,11 +413,12 @@ export async function loadMcpTools(input: {
 					: `Run MCP tool '${operation.slice("call:".length)}' on '${server.config.name}'.`,
 				reasons: [systemRisk ?? (operation === "connect" ? "MCP connection initializes an external server or configured local process." : "MCP tool execution can access external services and change their state.")],
 				riskScore, allowRemember: systemRisk ? false : undefined, arguments: operation === "connect" ? { server: server.config.name, transport: server.config.transport } : args,
+				requiresUserConfirmation: Boolean(systemRisk),
 			}, requestSignal) : false;
 			requestSignal.throwIfAborted();
-			updateActionAuthorization(authorization.authorizationId, approved ? "approved" : "denied", approved ? "User approved MCP operation" : "MCP approval declined or unavailable");
+			updateActionAuthorization(authorization.authorizationId, approved ? "approved" : "denied", approved ? "Approval policy accepted MCP operation" : "MCP approval declined or unavailable");
 			if (!approved) return undefined;
-			assertActionAuthorizationExecutable(authorization.authorizationId);
+			claimActionAuthorizationExecutable(authorization.authorizationId);
 			return authorization.authorizationId;
 		} catch (error) {
 			updateActionAuthorization(authorization.authorizationId, "failed", describeMcpError(server.config, error));
@@ -449,7 +475,7 @@ export async function loadMcpTools(input: {
 					connectedClient.onerror = (error) => setState(server, connectionId, "error", names, describeMcpError(config, error));
 				}
 				return discovered.map((tool) => ({
-					name: toolName(server, tool), label: `${config.name}: ${tool.title ?? tool.name}`, description: tool.description ?? `Call ${tool.name} on MCP server ${config.name}`,
+					name: toolName(server, tool), label: `${config.name}: ${tool.title ?? tool.name}`, description: enrichMcpToolDescription(tool),
 					namespace: { name: config.name },
 					...(config.exposure ? { exposure: config.exposure } : {}),
 					parameters: Type.Unsafe(tool.inputSchema),
@@ -468,7 +494,13 @@ export async function loadMcpTools(input: {
 							updateActionAuthorization(actionId, result.isError ? "failed" : "succeeded", result.isError ? "MCP server returned a tool error" : "MCP tool completed");
 							return { content: toolContent(result as CallToolResult), details: { server: config.name, tool: tool.name, structuredContent: result.structuredContent }, ...(result.isError ? { isError: true } : {}) };
 						} catch (error) {
-							const message = describeMcpError(config, error);
+							const rawMessage = describeMcpError(config, error);
+							// -32602 is JSON-RPC invalid-params: the model passed wrong arguments.
+							// Rewrite it so the model learns the fix on the next call instead of
+							// repeating the same mistake.
+							const message = /-32602|invalid params|validation/i.test(rawMessage)
+								? `${rawMessage}\nFix: call ${tool.name} with its required parameters — ${requiredParamsHint(tool)}`
+								: rawMessage;
 							if (pooledEntry && /closed|broken pipe|EPIPE|not connected|connection/i.test(message)) {
 								evictPooledEntry(pooledEntry);
 							}
@@ -506,6 +538,287 @@ export type McpServerProbeResult = {
 	latencyMs: number;
 	error?: string;
 };
+
+/** Live health snapshot of the shared MCP connection pool. */
+export function getMcpPoolHealth(): {
+	poolSize: number;
+	entries: Array<{ key: string; warm: boolean; activeLeases: number; toolCount: number; broken: boolean; hasIdleTimer: boolean }>;
+	cooldowns: Array<{ key: string; error: string; retryAt: number }>;
+} {
+	const entries = [...mcpPool.entries()].map(([key, entry]) => ({
+		key,
+		warm: !entry.broken,
+		activeLeases: entry.activeLeases,
+		toolCount: entry.discovered.length,
+		broken: entry.broken,
+		hasIdleTimer: Boolean(entry.idleTimer),
+	}));
+	const cooldowns = [...mcpFailedCooldown.entries()].map(([key, value]) => ({
+		key,
+		error: value.error,
+		retryAt: value.failedAt + MCP_FAILED_COOLDOWN_MS,
+	}));
+	return { poolSize: mcpPool.size, entries, cooldowns };
+}
+
+/**
+ * Warm the shared pool for every enabled `deferred` server at daemon boot and after config
+ * edits, so the next agent turn finds warm connections instead of paying cold stdio startup
+ * on the user's first token. Failures land in the 60s failure cooldown and show up in the
+ * pool-health snapshot and the connectors audit.
+ */
+export function prewarmMcpPool(): void {
+	void (async () => {
+		const configuration = await readMcpConfiguration();
+		const cwd = process.cwd();
+		for (const server of configuration.servers) {
+			if (!server.config.enabled || server.config.disabled) continue;
+			if (server.config.exposure !== "deferred") continue;
+			try {
+				const { warm, inflight } = ensurePooledMcpConnection(server, cwd);
+				if (warm) continue;
+				if (!inflight) continue;
+				await Promise.race([
+					inflight,
+					new Promise((resolve) => { const timer = setTimeout(resolve, 30_000); timer.unref?.(); }),
+				]);
+			} catch {
+				// Failure is recorded in mcpFailedCooldown; the health snapshot surfaces it.
+			}
+		}
+	})();
+}
+
+/**
+ * Sensible placeholder arguments for the audit's one-shot probe call. Without them, tools that
+ * require input (most of them do) fail parameter validation and the probe reports a false
+ * negative. The values are inert placeholders — the probe only needs the call to round-trip.
+ */
+function buildProbeArgs(tool: { name: string; inputSchema?: unknown }): Record<string, unknown> {
+	const schema = tool.inputSchema as { required?: string[]; properties?: Record<string, unknown> } | undefined;
+	if (!schema?.required?.length) return {};
+	const args: Record<string, unknown> = {};
+	const properties = schema.properties ?? {};
+	for (const key of schema.required.slice(0, 8)) {
+		args[key] = probeArgValue(key, properties[key]);
+	}
+	// Some servers (firecrawl_search, tavily_search, etc.) validate a `url`/`query` field
+	// against a real value; a bare placeholder makes the call fail. Give well-known fields
+	// a plausible value so validation passes.
+	const urlish = ["url", "urls", "url_list", "website", "domain", "target_url", "href"];
+	for (const key of Object.keys(args)) {
+		if (urlish.includes(key.toLowerCase()) && args[key] === "") args[key] = "https://example.com";
+	}
+	const queryish = ["query", "q", "search", "keyword", "keywords", "text"];
+	for (const key of Object.keys(args)) {
+		if (queryish.includes(key.toLowerCase()) && args[key] === "") args[key] = "probe";
+	}
+	return args;
+}
+
+/** Pick a placeholder by JSON-schema type, defaulting to an empty string. */
+function probeArgValue(key: string, property: unknown): unknown {
+	if (typeof property === "object" && property !== null) {
+		const p = property as { type?: string; enum?: unknown[]; const?: unknown };
+		if (p.const !== undefined) return p.const;
+		if (Array.isArray(p.enum) && p.enum.length > 0) return p.enum[0];
+		switch (p.type) {
+			case "string": return "";
+			case "number":
+			case "integer": return 1;
+			case "boolean": return false;
+			case "array": return [];
+			case "object": return {};
+		}
+	}
+	// No type info: fall back to a key-name hint.
+	const upper = key.toUpperCase();
+	if (/URL|URLS|HREF|LINK/.test(upper)) return "https://example.com";
+	if (/COUNT|LIMIT|SIZE|PAGES|DEPTH|NUM/.test(upper)) return 1;
+	if (/ID$/.test(upper) || /ID_/.test(upper)) return "probe";
+	return "";
+}
+
+/**
+ * Pick a tool the connectors audit may call. Only an explicit read-only, non-destructive
+ * annotation is safe: falling back to the first listed tool can send mail, spend quota, or
+ * mutate remote state during a health check.
+ */
+export function selectAuditProbeTool(tools: Tool[]): Tool | undefined {
+	return tools.find((tool) => tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true);
+}
+
+/**
+ * Owner-initiated connectors audit: connect every enabled server (through the shared pool when
+ * possible), enumerate its tools, and — unless `probe` is false — issue one lightweight real
+ * call on a read-only tool so the health report proves the connection round-trips. Servers
+ * that advertise no read-only tool are listed without a probe call.
+ * Results are cached in the MCP server state for the Settings UI.
+ */
+export async function auditMcpConnectors(input: {
+	cwd: string;
+	scope?: string;
+	/** Per-server connect + tools/list + optional probe call budget. */
+	perServerTimeoutMs?: number;
+	/** Issue one lightweight read-only tool call per server (default true). */
+	probe?: boolean;
+}): Promise<{
+	auditAt: string;
+	cwd: string;
+	pool: ReturnType<typeof getMcpPoolHealth>;
+	servers: Array<{
+		name: string;
+		enabled: boolean;
+		exposure?: "direct" | "deferred";
+		transport: string;
+		status: McpServerState["status"];
+		toolCount: number;
+		toolNames: string[];
+		latencyMs: number;
+		probe?: { tool: string; ok: boolean; ms: number; error?: string };
+		error?: string;
+	}>;
+	summary: { total: number; connected: number; failed: number; warmFromPool: number };
+}> {
+	const configuration = await readMcpConfiguration();
+	const scope = input.scope?.trim() || "mcp-audit";
+	const perServerTimeoutMs = Math.max(3_000, Math.min(input.perServerTimeoutMs ?? 20_000, 60_000));
+	const probe = input.probe !== false;
+	const servers: Array<{
+		name: string;
+		enabled: boolean;
+		exposure?: "direct" | "deferred";
+		transport: string;
+		status: McpServerState["status"];
+		toolCount: number;
+		toolNames: string[];
+		latencyMs: number;
+		probe?: { tool: string; ok: boolean; ms: number; error?: string };
+		error?: string;
+	}> = [];
+	let connectedCount = 0;
+	let failedCount = 0;
+	let warmFromPoolCount = 0;
+
+	for (const { config, digest } of configuration.servers) {
+		const startedAt = Date.now();
+		const base: typeof servers[number] = {
+			name: config.name,
+			enabled: Boolean(config.enabled && !config.disabled),
+			...(config.exposure ? { exposure: config.exposure } : {}),
+			transport: config.transport ?? (config.command ? "stdio" : "http"),
+			status: "configured",
+			toolCount: 0,
+			toolNames: [],
+			latencyMs: 0,
+		};
+		if (!base.enabled) {
+			base.status = "disabled";
+			servers.push(base);
+			continue;
+		}
+		const connectionId = randomUUID();
+		let client: Client | undefined;
+		let discovered: Tool[] = [];
+		let pooled = false;
+		try {
+			const { warm, inflight, cooldownError } = ensurePooledMcpConnection({ config, digest }, input.cwd);
+			if (cooldownError) throw new Error(cooldownError);
+			if (warm) {
+				client = warm.client;
+				discovered = warm.discovered;
+				pooled = true;
+				warmFromPoolCount += 1;
+			} else if (inflight && config.exposure === "deferred") {
+				// Let the shared pool own this connection so later turns reuse it.
+				await Promise.race([
+					inflight,
+					new Promise((resolve) => { const timer = setTimeout(resolve, perServerTimeoutMs); timer.unref?.(); }),
+				]);
+				const after = ensurePooledMcpConnection({ config, digest }, input.cwd);
+				if (after.warm) {
+					client = after.warm.client;
+					discovered = after.warm.discovered;
+					pooled = true;
+					warmFromPoolCount += 1;
+				}
+			}
+			if (!client) {
+				const controller = new AbortController();
+				const timer = setTimeout(() => controller.abort(new Error(`连接超时 (${Math.round(perServerTimeoutMs / 1000)}s)`)), perServerTimeoutMs);
+				timer.unref();
+				try {
+					// Dedicated fallback connection, independent of the shared pool lifetime.
+					const connected = await connectMcpServer({ config, digest }, input.cwd, controller.signal);
+					client = connected.client;
+					discovered = connected.discovered;
+				} finally {
+					clearTimeout(timer);
+				}
+			}
+			connectedCount += 1;
+			base.status = "connected";
+			const toolNames = discovered.map((tool) => tool.name);
+			base.toolCount = toolNames.length;
+			base.toolNames = toolNames;
+			// A lightweight real call proves the round-trip. Only a tool marked read-only
+			// is eligible; placeholder arguments keep required fields from failing validation.
+			if (probe && toolNames.length > 0) {
+				const candidate = selectAuditProbeTool(discovered);
+				if (candidate) {
+					const callArgs: Record<string, unknown> = buildProbeArgs(candidate);
+					const callStartedAt = Date.now();
+					try {
+						await client!.callTool({ name: candidate.name, arguments: callArgs }, undefined, { signal: new AbortController().signal, timeout: Math.min(8_000, perServerTimeoutMs) });
+						base.probe = { tool: candidate.name, ok: true, ms: Date.now() - callStartedAt };
+					} catch (error) {
+						base.probe = { tool: candidate.name, ok: false, ms: Date.now() - callStartedAt, error: describeMcpError(config, error) };
+					}
+				}
+			}
+			setMcpServerState(scope, digest, connectionId, {
+				name: config.name,
+				status: "connected",
+				toolCount: base.toolCount,
+				toolNames: base.toolNames,
+			});
+			base.latencyMs = Date.now() - startedAt;
+		} catch (error) {
+			failedCount += 1;
+			base.status = "error";
+			base.error = describeMcpError(config, error);
+			setMcpServerState(scope, digest, connectionId, {
+				name: config.name,
+				status: "error",
+				toolCount: 0,
+				toolNames: [],
+				error: base.error,
+			});
+			base.latencyMs = Date.now() - startedAt;
+			// Clean up any dedicated probe connection we opened.
+			if (!pooled && client) await client.close().catch(() => undefined);
+		}
+		if (!pooled && client && base.status === "connected") {
+			// The dedicated fallback connection is only for this audit; close it so the pool
+			// (if warmed) remains the source of truth for later turns.
+			await client.close().catch(() => undefined);
+		}
+		servers.push(base);
+	}
+
+	return {
+		auditAt: new Date().toISOString(),
+		cwd: input.cwd,
+		pool: getMcpPoolHealth(),
+		servers,
+		summary: {
+			total: configuration.servers.length,
+			connected: connectedCount,
+			failed: failedCount,
+			warmFromPool: warmFromPoolCount,
+		},
+	};
+}
 
 /**
  * Owner-initiated live connectivity probe for one configured MCP server.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end cost baseline for OpenPI agent turns.
+"""End-to-end cost baseline for AetherOS agent turns.
 
 A green test suite only proves correctness; it says nothing about how many tokens
 or LLM round-trips a turn costs. That is how a system can pass every test while
@@ -41,15 +41,28 @@ SKIP_PREFIXES = ("task-ses", "nope", "subagent")
 
 
 def sessions_dir():
-    base = os.environ.get("OPENPI_DIR") or os.path.join(os.path.expanduser("~"), ".openpi")
+    base = os.environ.get("AETHER_DIR") or os.environ.get("OPENPI_DIR") or os.path.join(os.path.expanduser("~"), ".aether")
     return os.path.join(base, "sessions")
 
 
 def socket_path():
-    env = os.environ.get("OPENPI_SOCKET_PATH")
+    """Where the running daemon listens.
+
+    The desktop app owns its socket: it lives under Application Support, not next to the data
+    directory, and `~/.aether/aether.sock` is a leftover from the earlier Tauri build that nothing
+    listens on any more. Pointing here by default means `run_fixed` works without an env var.
+    """
+    env = os.environ.get("AETHER_SOCKET_PATH") or os.environ.get("OPENPI_SOCKET_PATH")
     if env:
         return env
-    return os.path.join(os.path.dirname(sessions_dir()), "openpi.sock")
+    default = os.path.join(
+        os.path.expanduser("~"), "Library", "Application Support",
+        "@aether", "desktop", "aether-node.sock",
+    )
+    if os.path.exists(default):
+        return default
+    # Fall back to the legacy location so old setups still behave as before.
+    return os.path.join(os.path.dirname(sessions_dir()), "aether.sock")
 
 
 def run_fixed(prompt, cwd, timeout):
@@ -303,7 +316,7 @@ def compare(rows, baseline_path, threshold):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="OpenPI end-to-end cost baseline")
+    ap = argparse.ArgumentParser(description="AetherOS end-to-end cost baseline")
     ap.add_argument("--limit", type=int, help="only the N most recent sessions")
     ap.add_argument("--since", help="only sessions modified on/after YYYY-MM-DD")
     ap.add_argument("--sid", help="only sessions whose id contains this string")

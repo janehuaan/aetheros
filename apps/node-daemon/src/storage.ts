@@ -288,6 +288,25 @@ export function upsertProactiveActionCard(input: {
 	});
 }
 
+/** Keep only the newest open card per evolution rule; older daily duplicates are noise. */
+export function closeSupersededEvolutionCards(): number {
+	return write((db) => {
+		const result = db.prepare(`
+			WITH ranked AS (
+				SELECT id, ROW_NUMBER() OVER (
+					PARTITION BY json_extract(payload, '$.proposal.rule')
+					ORDER BY created_at DESC, id DESC
+				) AS rowNumber
+				FROM action_cards
+				WHERE action_type = 'evolution_proposal' AND status = 'open'
+			)
+			UPDATE action_cards SET status = 'dismissed'
+			WHERE id IN (SELECT id FROM ranked WHERE rowNumber > 1)
+		`).run();
+		return Number(result.changes ?? 0);
+	});
+}
+
 export function claimActionCardExecution(id: string, startedAt: string): boolean {
 	return write((db) => {
 		db.exec("BEGIN IMMEDIATE");

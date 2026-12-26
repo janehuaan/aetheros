@@ -15,9 +15,9 @@
 	},
 	"dependencies": {
 		"@aether/superagent": "0.1.0",
-		"@earendil-works/pi-agent-core": "1.6.1",
-		"@earendil-works/pi-ai": "1.6.1",
-		"@earendil-works/pi-coding-agent": "1.6.1",
+		"@earendil-works/pi-agent-core": "1.8.0",
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-coding-agent": "1.8.0",
 		"@huggingface/transformers": "3.8.1",
 		"@modelcontextprotocol/sdk": "1.32.2",
 		"@noble/hashes": "1.8.0",

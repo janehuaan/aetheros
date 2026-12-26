@@ -16,11 +16,59 @@ const cleanName = (input: unknown): string | undefined => typeof input === "stri
 	? input.replace(/[\r\n\t]/g, " ").slice(0, 120)
 	: undefined;
 
-function openDatabase(): DatabaseSync {
+/**
+ * One connection for the daemon's lifetime.
+ *
+ * The previous implementation opened a fresh `DatabaseSync` for every lifecycle event, which cost
+ * ~6 ms per event on the real database (open + three statements). A turn emits one of these per
+ * assistant message and two per tool call, so the connection churn was measurable on the agent
+ * loop. `synchronous = NORMAL` is safe with WAL and avoids an fsync per commit; the sequence high
+ * water mark is kept in memory so the `MAX(sequence)` scan runs once per session, not per event.
+ */
+type TraceConnection = {
+	path: string;
+	db: DatabaseSync;
+	sequences: Map<string, number>;
+	writesSincePrune: number;
+};
+
+let traceConnection: TraceConnection | undefined;
+
+function openTraceDatabase(path: string): TraceConnection {
 	assertNodeWritesEnabled();
-	const db = new DatabaseSync(databasePath);
-	db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-	return db;
+	const db = new DatabaseSync(path);
+	db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+	return { path, db, sequences: new Map(), writesSincePrune: 0 };
+}
+
+function traceDb(): TraceConnection {
+	const path = databasePath;
+	if (traceConnection?.path === path) return traceConnection;
+	closeConversationTraceDatabase();
+	traceConnection = openTraceDatabase(path);
+	return traceConnection;
+}
+
+/** Drop the cached connection (database recreated, daemon shutdown, or tests). */
+export function closeConversationTraceDatabase(): void {
+	const current = traceConnection;
+	traceConnection = undefined;
+	if (!current) return;
+	try { current.db.close(); } catch { /* already closed */ }
+}
+
+function nextSequence(connection: TraceConnection, sessionId: string): number {
+	const cached = connection.sequences.get(sessionId);
+	if (cached !== undefined) {
+		connection.sequences.set(sessionId, cached + 1);
+		return cached;
+	}
+	const row = connection.db
+		.prepare("SELECT COALESCE(MAX(sequence),0)+1 AS sequence FROM conversation_trace_events WHERE session_id=?")
+		.get(sessionId) as { sequence?: number } | undefined;
+	const next = Number(row?.sequence ?? 1);
+	connection.sequences.set(sessionId, next + 1);
+	return next;
 }
 
 /** Persist only explicitly selected lifecycle metadata; message/tool content is never stored. */
@@ -61,14 +109,15 @@ export function recordConversationTraceEvent(sessionId: string, event: unknown):
 	if (!summary) return;
 
 	assertNodeWritesEnabled();
-	const db = openDatabase();
-	try {
-		const sequence = Number((db.prepare("SELECT COALESCE(MAX(sequence),0)+1 AS sequence FROM conversation_trace_events WHERE session_id=?").get(sessionId) as { sequence: number }).sequence);
-		const createdAt = new Date().toISOString();
-		db.prepare("INSERT INTO conversation_trace_events(id,session_id,sequence,event_type,summary,details_json,created_at) VALUES(?,?,?,?,?,?,?)")
-			.run(`cte-${randomUUID()}`, sessionId, sequence, type, summary, JSON.stringify(details), createdAt);
-		db.prepare(`DELETE FROM conversation_trace_events WHERE session_id=? AND sequence <= (
+	const connection = traceDb();
+	const sequence = nextSequence(connection, sessionId);
+	connection.db.prepare("INSERT INTO conversation_trace_events(id,session_id,sequence,event_type,summary,details_json,created_at) VALUES(?,?,?,?,?,?,?)")
+		.run(`cte-${randomUUID()}`, sessionId, sequence, type, summary, JSON.stringify(details), new Date().toISOString());
+	connection.writesSincePrune += 1;
+	// Prune in batches: the old per-event DELETE with a correlated subquery doubled the write cost.
+	if (connection.writesSincePrune % 200 === 0) {
+		connection.db.prepare(`DELETE FROM conversation_trace_events WHERE session_id=? AND sequence <= (
 			SELECT sequence FROM conversation_trace_events WHERE session_id=? ORDER BY sequence DESC LIMIT 1 OFFSET 1999
 		)`).run(sessionId, sessionId);
-	} finally { db.close(); }
+	}
 }

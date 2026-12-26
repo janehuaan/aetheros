@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import { formatAgentError } from "./agent-error";
 
 describe("formatAgentError", () => {
+	it("explains a mandate revocation as a recovery, not a model failure", () => {
+		expect(formatAgentError("Execution mandate was revoked")).toContain("这不是模型执行失败");
+		expect(formatAgentError("Execution mandate revoked because the daemon restarted")).toContain("内核重启");
+	});
 	it("explains an explicit token limit termination", () => {
 		expect(formatAgentError("Pi run exceeded the 30000-token budget")).toContain("30,000 上限");
 	});

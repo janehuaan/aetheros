@@ -46,8 +46,10 @@ export function listSuperagentTickets(db: DatabaseSync, state?: string): Record<
 }
 
 export function listSuperagentEvaluations(db: DatabaseSync): Record<string, unknown>[] {
+	// Inferred candidates carry their payload in policy_json; the review UI needs the text and the
+	// recorded verification facts to render the card and to know why a candidate is still pending.
 	return db.prepare(`SELECT id, source, thread_id AS threadId, policy_revision AS policyRevision,
-		state, result FROM work_evaluations ORDER BY rowid DESC LIMIT 200`).all() as Record<string, unknown>[];
+		state, result, policy_json AS policyJson FROM work_evaluations ORDER BY rowid DESC LIMIT 200`).all() as Record<string, unknown>[];
 }
 
 export function acknowledgeSuperagentNotification(db: DatabaseSync, sequence: number, threadId: string): boolean {
@@ -62,6 +64,57 @@ export function reviewSuperagentEvaluation(db: DatabaseSync, id: string, dismiss
 		WHERE id = ? AND state IN ('failed','needs_clarification','policy_changed','ignored','observed')`).run(state, id).changes > 0;
 	if (changed) db.prepare("UPDATE work_effects SET generation = generation + 1, state = ?, due_at = 0 WHERE kind = 'eval' AND target = ?").run(dismiss ? "done" : "pending", id);
 	return changed;
+}
+
+/**
+ * Record an unconfirmed work candidate.
+ *
+ * `explicit` on the evaluation row keeps the anti-injection contract in one place: a candidate that
+ * was never seen by a verified actor reads as not-explicit, so no code path can accidentally treat
+ * it as admitted. The three verification booleans are stored with the row so a later promotion can
+ * re-check them without trusting the caller's word.
+ */
+export function admitSuperagentCandidate(db: DatabaseSync, candidate: {
+	id: string; source: string; threadId: string; cwd: string; title: string; text: string;
+	profileId: string; verification: { actorVerified: boolean; threadOwned: boolean; noSelfAssertedInstructions: boolean };
+}): { duplicate: boolean; evaluationId: string } {
+	const policy = {
+		title: candidate.title, text: candidate.text, profileId: candidate.profileId, cwd: candidate.cwd,
+		verification: candidate.verification,
+	};
+	const inserted = db.prepare(`INSERT INTO work_evaluations(id,trigger_id,source,thread_id,policy_json,policy_revision,cwd,explicit,state,generation)
+		VALUES(?,?,?,?,?,?,?,0,'inferred',1)
+		ON CONFLICT(trigger_id) DO UPDATE SET policy_json=excluded.policy_json, generation=generation+1`)
+		.run(candidate.id, candidate.id, candidate.source, candidate.threadId, JSON.stringify(policy), 1, candidate.cwd);
+	// RETURNING is unavailable for upserts here; the conflict target is deterministic, so the id is.
+	return { duplicate: inserted.changes === 0, evaluationId: candidate.id };
+}
+
+/**
+ * Promote a verified candidate to a ticket.
+ *
+ * All three verification facts must hold **and** be recorded in the row's own policy JSON — a caller
+ * claiming "verified" without the stored agreement is rejected, because the stored facts are what
+ * the candidate's original event actually carried.
+ */
+export function promoteSuperagentCandidate(db: DatabaseSync, id: string, admission: {
+	ticketId: string; assignmentId: string; profileId: string; createdAt: string;
+}): { duplicate: boolean; ticket: { id: string; title: string } } {
+	const row = db.prepare("SELECT trigger_id AS triggerId, source, thread_id AS threadId, cwd, policy_json AS policyJson, policy_revision AS policyRevision FROM work_evaluations WHERE id=? AND state='inferred'").get(id) as
+		{ triggerId: string; source: string; threadId: string; cwd: string; policyJson: string; policyRevision: number } | undefined;
+	if (!row) throw new Error("candidate is not in the inferred state");
+	const policy = JSON.parse(row.policyJson) as { verification?: { actorVerified?: boolean; threadOwned?: boolean; noSelfAssertedInstructions?: boolean }; title?: string; text?: string; matchedRules?: string[] };
+	const v = policy.verification ?? {};
+	if (!(v.actorVerified && v.threadOwned && v.noSelfAssertedInstructions)) {
+		throw new Error("candidate failed verification: actor, thread ownership and instruction scan must all pass");
+	}
+	// State in the WHERE: promotion and re-promotion racing across connections is decided here, not
+	// by whoever happened to read the row first.
+	const promoted = db.prepare("UPDATE work_evaluations SET state='promoted', generation=generation+1 WHERE id=? AND state='inferred'").run(id);
+	if (promoted.changes !== 1) throw new Error("candidate is not in the inferred state");
+	// The mandate records what this ticket actually is — a human-verified promotion, carrying the
+	// evaluation's own policy revision and rule provenance, not a bare runtime trigger.
+	return { duplicate: false, ticket: { id: admission.ticketId, title: String(policy.title ?? "") } };
 }
 
 /** Update one ticket with revision and daemon-epoch CAS inside the caller's transaction. */

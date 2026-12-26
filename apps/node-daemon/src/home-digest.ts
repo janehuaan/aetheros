@@ -5,6 +5,7 @@ import { storedAppToken } from "./app-auth.js";
 import { getAppSettings } from "./conversation-config.js";
 import { systemProxy } from "./network-proxy.js";
 import { subscribeRuntimeSignal } from "./runtime-events.js";
+import { withDeadline } from "./bounded-io.js";
 
 export type HomeDigestKind = "mail" | "github" | "calendar";
 
@@ -99,6 +100,13 @@ export async function getHomeDigest(options: { forceRefresh?: boolean } & HomeDi
 	return digest;
 }
 
+/** Full per-account mail list for the daily brief (the home card keeps only the newest few). */
+export async function getMailDigest(options: HomeDigestDeps = {}): Promise<{ items: HomeDigestItem[]; errors: Record<string, string> }> {
+	const listServers = options.listServers ?? (async () => (await listMcpServerConfigs()).servers);
+	const result = await loadMail(listServers, options).catch((error): SourceResult => ({ items: [], error: message(error) }));
+	return { items: result.items, errors: { ...(result.errors ?? {}), ...(result.error ? { 邮件: result.error } : {}) } };
+}
+
 function buildErrors(entries: Record<string, string | undefined>): Record<string, string> {
 	const errors: Record<string, string> = {};
 	for (const [source, error] of Object.entries(entries)) {
@@ -144,10 +152,12 @@ async function defaultFetchJson(url: string, init?: { headers?: Record<string, s
 // --- Mail (legacy IMAP mailboxes exposed through their own MCP stdio server) ---
 
 interface MailEntry {
+	id?: number | string;
 	uid?: number | string;
 	subject?: string;
 	from?: string;
 	date?: string;
+	unread?: boolean;
 	flags?: string[];
 }
 
@@ -163,14 +173,17 @@ export function parseMailListResponse(text: string, source: string): HomeDigestI
 	return parsed.slice(0, MAIL_LIMIT).flatMap((entry: MailEntry) => {
 		const subject = typeof entry?.subject === "string" ? entry.subject.trim() : "";
 		if (!subject) return [];
+		const unread = typeof entry.unread === "boolean"
+			? entry.unread
+			: !Array.isArray(entry.flags) || !entry.flags.includes("\\Seen");
 		return [{
-			id: `mail:${source}:${entry.uid ?? subject}`,
+			id: `mail:${source}:${entry.id ?? entry.uid ?? subject}`,
 			kind: "mail" as const,
 			source,
 			title: subject,
 			...(typeof entry.from === "string" ? { from: displaySender(entry.from) } : {}),
 			...(typeof entry.date === "string" ? { at: entry.date } : {}),
-			unread: !Array.isArray(entry.flags) || !entry.flags.includes("\\Seen"),
+			unread,
 		}];
 	});
 }
@@ -203,7 +216,7 @@ async function loadMail(listServers: HomeDigestDeps["listServers"], deps: HomeDi
 
 async function fetchMailFromServer(server: McpServerConfig): Promise<SourceResult> {
 	const source = server.env?.EMAIL_ACCOUNT_NAME || server.name;
-	const raw = await callStdioTool(server, `${source}_list_emails`, { mailbox: "INBOX", limit: MAIL_LIMIT, unseen_only: false });
+	const raw = await callStdioTool(server, "mail_list", { mailbox: "INBOX", limit: MAIL_LIMIT, unseen_only: false });
 	return { items: parseMailListResponse(raw, source) };
 }
 
@@ -447,7 +460,7 @@ async function refreshWatcher(active: Watcher, force: boolean): Promise<void> {
 	}
 	active.refreshing = true;
 	try {
-		const digest = await getHomeDigest({ ...active.deps, forceRefresh: force });
+		const digest = await withDeadline(getHomeDigest({ ...active.deps, forceRefresh: force }), 30_000, "home digest refresh");
 		active.lastDeliveredAt = (active.deps.now ?? Date.now)();
 		for (const listener of active.listeners) listener(digest);
 	} catch {

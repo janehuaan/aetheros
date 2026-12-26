@@ -1,5 +1,10 @@
 /** Turn verbose upstream errors into a short, actionable message for chat UI. */
 export function formatAgentError(error: string): string {
+	// A mandate only dies with the daemon (restart/recovery) or after the turn
+	// settled; neither is a model failure. Say so instead of flashing a red error.
+	if (/Execution mandate (was revoked|closed|revoked because)/i.test(error)) {
+		return "本轮因内核重启或回合结束而中断，进度已保留。稍后重新发送即可继续；这不是模型执行失败。";
+	}
 	const tokenLimit = /Pi run exceeded the (\d+)-token budget/.exec(error);
 	if (tokenLimit) return `本轮累计 Token 用量超过设置的 ${Number(tokenLimit[1]).toLocaleString("zh-CN")} 上限，执行已停止。`;
 	if (/auth_unavailable|no auth available/i.test(error)) {

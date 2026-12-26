@@ -74,7 +74,7 @@ describe("conversation stream subscription lifecycle", () => {
 		expect(resync).toContain("syncQueuedFollowUps(sessionId)");
 		expect(resync).toContain("restoreStreamingMessage(next, snapshot, current)");
 		expect(resync).toContain("snapshot.tools");
-		expect(resync).toContain("setRunningTools(resumedTools)");
+		expect(resync).toContain('applySession({ type: "tools-resumed", tools: resumedTools })');
 	});
 
 	it("reconciles the optimistic stop if the daemon rejects abort", () => {

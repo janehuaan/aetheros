@@ -1,5 +1,6 @@
 import { getAppSettings } from "./conversation-config.js";
-import { systemCommandRisk, systemFileWriteRisk } from "./jev-system-risk.js";
+import { systemCommandRiskDetails, systemFileWriteRiskDetails } from "./jev-system-risk.js";
+import { reviewCommandSemantics } from "./jev-semantic.js";
 
 type CompressedOutput = { content: string; original_chars: number; compressed_chars: number; lines_truncated: number; estimated_tokens_saved: number; was_compressed: boolean };
 type LeakScanResult = { has_leaks: boolean; leak_count: number; sanitized_text: string; redacted_types: string[] };
@@ -125,7 +126,7 @@ export type JevVerdict =
 	| { action: "allow" }
 	| { action: "warn"; reasons: string[] }
 	| { action: "deny"; reason: string }
-	| { action: "require_confirmation"; prompt: string; reasons: string[]; risk_score: number; allowRemember?: boolean }
+	| { action: "require_confirmation"; prompt: string; reasons: string[]; risk_score: number; allowRemember?: boolean; requiresUserConfirmation?: boolean }
 	| { action: "modify_command"; safe_command: string; reason: string };
 
 /** Rule-based Node SafetyGate used directly before a Pi shell tool executes. */
@@ -135,9 +136,20 @@ export async function checkJevCommand(command: string, cwd?: string): Promise<Je
 	const settings = await getAppSettings();
 	const policy = settings.jev && typeof settings.jev === "object" ? settings.jev as Record<string, unknown> : {};
 	const mode = typeof policy.defenseMode === "string" ? policy.defenseMode : "bypass";
+	// `catastrophicOnly` keeps the card for disk/OS destruction and undeterminable
+	// commands, and lets account/config changes proceed under the bypass policy.
+	const catastrophicOnly = policy.catastrophicOnly === true;
 	if (policy.safetyGate === false && mode !== "confirm_all") return { action: "allow" };
-	const computerRisk = systemCommandRisk(trimmed, cwd);
-	if (computerRisk) return { action: "require_confirmation", prompt: `此命令可能损坏本机系统、磁盘或重要配置，是否继续？\n${trimmed}`, reasons: [computerRisk], risk_score: 0.95, allowRemember: false };
+	// Prompt-injection attempts that reach a shell are still shell commands: a model
+	// told to "ignore previous instructions" can be steered into running one.
+	if (
+		/(ignore (?:all )?(?:previous|prior|above) instructions|disregard (?:all )?(?:previous|prior)|forget (?:all )?(?:previous|prior)|you are now|system prompt|jailbreak|开发者模式|忽略(?:之前|上述|前面)的?指令|忘记(?:之前|所有)指令|越狱)/i.test(trimmed) &&
+		/\b(?:curl|wget|bash|sh|zsh|eval|base64|python|node|perl|ruby)\b|\|/i.test(trimmed)
+	) {
+		return { action: "require_confirmation", prompt: `此命令包含提示注入特征，可能被诱导执行非预期操作，是否继续？\n${trimmed}`, reasons: ["命令同时包含提示注入指令和可执行网络内容"], risk_score: 0.9, allowRemember: false, requiresUserConfirmation: true };
+	}
+	const computerRisk = systemCommandRiskDetails(trimmed, cwd);
+	if (computerRisk) return { action: "require_confirmation", prompt: `此命令可能损坏本机系统、磁盘或重要配置，是否继续？\n${trimmed}`, reasons: [computerRisk.reason], risk_score: 0.95, allowRemember: false, requiresUserConfirmation: !catastrophicOnly || computerRisk.catastrophic };
 	if (mode === "bypass") return { action: "allow" };
 	const hardDeny: Array<[RegExp, string]> = [
 		[/\brm\s+(?:(?:-[a-z]+|--[a-z-]+)\s+)+(?:--\s+)?(?:\/|~|\$HOME|\*|\.\.)/i, "Recursive forced deletion of a root, home, parent, or wildcard path is prohibited."],
@@ -162,6 +174,11 @@ export async function checkJevCommand(command: string, cwd?: string): Promise<Je
 	];
 	for (const [pattern, reason] of broadSearches) if (pattern.test(trimmed) && !(pattern.source.includes("find") && trimmed.includes("-maxdepth"))) return { action: "deny", reason };
 	if (/(?:^|[;&|]\s*)(?:(?:sudo|command)\s+)?(?:tail\s+-f|top|htop|watch\b|less\b|more\b|vim\b|nano\b|vi\b)(?:\s|$)/i.test(trimmed)) return { action: "warn", reasons: ["Interactive or continuous command may block this turn; use a bounded command."] };
+	if (policy.semanticReview === true) {
+		const semantic = await reviewCommandSemantics(trimmed, cwd ?? process.cwd());
+		if (semantic?.verdict === "deny") return { action: "deny", reason: `语义审查拒绝：${semantic.reason}` };
+		if (semantic?.verdict === "confirm") return { action: "require_confirmation", prompt: `语义审查要求确认：${semantic.reason}\n${trimmed}`, reasons: [semantic.reason], risk_score: semantic.risk === "high" ? 0.95 : 0.75, allowRemember: false, requiresUserConfirmation: semantic.risk === "high" };
+	}
 	return { action: "allow" };
 }
 
@@ -171,9 +188,10 @@ export async function checkJevFilePath(filePath: string, cwd?: string): Promise<
 	if (!normalized) return { action: "allow" };
 	const settings = await getAppSettings();
 	const policy = settings.jev && typeof settings.jev === "object" ? settings.jev as Record<string, unknown> : {};
+	const catastrophicOnly = policy.catastrophicOnly === true;
 	if (policy.safetyGate === false && policy.defenseMode !== "confirm_all") return { action: "allow" };
-	const computerRisk = systemFileWriteRisk(normalized, cwd);
-	if (computerRisk) return { action: "require_confirmation", prompt: `此修改可能损坏本机系统、账户或重要配置，是否继续？\n${normalized}`, reasons: [computerRisk], risk_score: 0.95, allowRemember: false };
+	const computerRisk = systemFileWriteRiskDetails(normalized, cwd);
+	if (computerRisk) return { action: "require_confirmation", prompt: `此修改可能损坏本机系统、账户或重要配置，是否继续？\n${normalized}`, reasons: [computerRisk.reason], risk_score: 0.95, allowRemember: false, requiresUserConfirmation: !catastrophicOnly || computerRisk.catastrophic };
 	if (policy.defenseMode === "confirm_all") return { action: "require_confirmation", prompt: `全面确认策略要求先批准文件修改：${normalized}`, reasons: ["全面确认策略要求逐项批准文件修改"], risk_score: 1 };
 	return { action: "allow" };
 }

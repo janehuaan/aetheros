@@ -30,11 +30,25 @@ export function useChatScroll<T extends HTMLElement>(scope: string | undefined) 
 		return distanceFromBottom(viewport);
 	}, []);
 
-	/** Keep the viewport pinned to the bottom while `following` is on. */
+	/**
+ * Keep the viewport pinned to the bottom while `following` is on.
+ *
+ * Writes are coalesced into one per animation frame. Streamed text grows the content many times
+ * per second, and writing `scrollTop` on every grow makes the thread judder: the browser paints
+ * a frame mid-append, then gets yanked down again. One write per frame keeps the pin smooth and
+ * is indistinguishable from per-token pinning to the eye.
+ */
+	const pinFrame = useRef<number | undefined>(undefined);
 	const stickToBottom = useCallback(() => {
 		const viewport = scrollRef.current;
 		if (!viewport || !following.current) return;
-		viewport.scrollTop = viewport.scrollHeight;
+		if (pinFrame.current !== undefined) return;
+		pinFrame.current = requestAnimationFrame(() => {
+			pinFrame.current = undefined;
+			const target = scrollRef.current;
+			if (!target || !following.current) return;
+			target.scrollTop = target.scrollHeight;
+		});
 	}, []);
 
 	useLayoutEffect(() => {
@@ -65,6 +79,11 @@ export function useChatScroll<T extends HTMLElement>(scope: string | undefined) 
 		return () => {
 			observer.disconnect();
 			if (frame !== undefined) cancelAnimationFrame(frame);
+			// A pending pin must not run against a viewport that is going away.
+			if (pinFrame.current !== undefined) {
+				cancelAnimationFrame(pinFrame.current);
+				pinFrame.current = undefined;
+			}
 		};
 	}, [scope, distance]);
 

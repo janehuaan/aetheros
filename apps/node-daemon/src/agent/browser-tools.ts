@@ -16,7 +16,10 @@ export function createBrowserTools(): { tools: ToolDefinition[]; dispose(): Prom
 		if (!executablePath) throw new Error("Install Google Chrome or set AETHER_BROWSER_PATH to a Chromium executable");
 		// Lazy-load playwright-core only when the browser tool is actually invoked; importing it
 		// eagerly on every chat turn added ~500ms of module parsing even for text-only turns.
-		const { chromium } = await import("playwright-core");
+		// The kernel may ship without it (optional capability dependency): say so instead of ENOENT.
+		const { chromium } = await import("playwright-core").catch(() => {
+			throw new Error("Browser support is not installed in this kernel (playwright-core was excluded to save ~23 MiB). Install a kernel built with AETHER_KERNEL_WITH_CAPABILITY_DEPS=1 to enable it.");
+		});
 		browser = await chromium.launch({ executablePath, headless: true });
 		page = await browser.newPage();
 		page.setDefaultTimeout(15_000);

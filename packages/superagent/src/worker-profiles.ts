@@ -21,7 +21,7 @@ const PROFILES: Record<WorkerProfileId, WorkerProfile> = {
 	}),
 	review: Object.freeze({
 		id: "review", label: "只读审查", codingMode: false, verification: false, allowExtensions: false,
-		maxIterations: 2, maxTotalTokens: 48_000, maxTotalToolCalls: 120, maxDurationMs: 15 * 60_000,
+		maxIterations: 3, maxTotalTokens: 120_000, maxTotalToolCalls: 200, maxDurationMs: 20 * 60_000,
 		instruction: "Review the repository in read-only mode. Identify concrete defects, risks, and missing tests. Do not edit files, run commands, or claim that changes were made.",
 	}),
 };

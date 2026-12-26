@@ -18,10 +18,12 @@ describe("project and memory regression rendering", () => {
     expect(now).toContain('userProfile?.nickname?.trim() || "用户"');
   });
 
-  it("derives chat focus from actual goals instead of invented progress and completed tasks", () => {
+  it("keeps chat goal context sourced from real goals without a redundant focus strip", () => {
     const workspace = readFileSync(new URL("../workspace/workspace-preview.tsx", import.meta.url), "utf8");
-    expect(workspace).toContain("activeGoals.slice(0, 3).map");
-    expect(workspace).toContain("尚未设定目标");
+    expect(workspace).toContain('desktopApi.listPersonalGoals("active")');
+    expect(workspace).toContain("const activeGoal = activeGoals[0] ?? null;");
+    expect(workspace).toContain("goalTitle: activeGoal?.title");
+    expect(workspace).not.toContain("pa-focus-container");
     for (const placeholder of ["AetherOS 架构改造 72%", "2 个任务已完成", "构建检查通过 · 测试全绿", "决策待裁决: 熔断降级策略"]) {
       expect(workspace).not.toContain(placeholder);
     }

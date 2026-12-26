@@ -140,3 +140,28 @@ describe("Living Stage & Co-Presence engine", () => {
 		expect(stageHtml).toContain("桌面伴侣");
 	});
 });
+
+describe("stage subtitle deduplication", () => {
+	it("prefers the closing sentence when the spoken line would repeat the body opening", () => {
+		// The subtitle strip sits right above the rendered beat; when the spoken line is the body's
+		// own opening sentence the user reads the same words twice in a row.
+		const body = [
+			"这是你反复强调的那条。我跑测试的顺序是：",
+			"",
+			"1. 先跑错目录得出假红灯",
+			"2. 再切正确目录跑绿",
+			"",
+			"结论：绿了之后还继续查，才是这一步的真正区别。",
+		].join("\n");
+		const [beat] = parseStageBeats(`# 分镜\n${body}`);
+		// The subtitle must not be the same sentence the body opens with.
+		expect(beat.spokenLine.startsWith("这是你反复强调的那条")).toBe(false);
+		expect(beat.spokenLine).toContain("绿了之后");
+	});
+
+	it("keeps a spoken line that adds information instead of repeating the opening", () => {
+		const body = "这张图里有两个标注错误，其中一个会影响构建。";
+		const [beat] = parseStageBeats(body);
+		expect(beat.spokenLine).toBe("这张图里有两个标注错误，其中一个会影响构建。");
+	});
+});

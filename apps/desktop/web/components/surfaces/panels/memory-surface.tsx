@@ -112,7 +112,9 @@ export function MemorySurface({
 	onDelete(memoryType: string, key: string): void;
 }) {
 	const [activeDomain, setActiveDomain] = useState<"user" | "knowledge" | "experience">("user");
-	const [showMemoryManagement, setShowMemoryManagement] = useState(false);
+	// Governance is a first-class part of the memory surface, not a hidden diagnostic: it holds the
+	// only UI for memory visibility, cross-agent access and rollback, so it starts expanded.
+	const [showMemoryManagement, setShowMemoryManagement] = useState(true);
 	const [knowledgeTab, setKnowledgeTab] = useState<"handbook" | "index" | "entries">("handbook");
 	const [experienceTab, setExperienceTab] = useState<"skills" | "rollout" | "harness">("skills");
 	const [personalMemories, setPersonalMemories] = useState<PersonalMemoryRecord[]>([]);
@@ -367,6 +369,17 @@ export function MemorySurface({
 					<button
 						type="button"
 						className="button secondary"
+						onClick={onMaintain}
+						disabled={maintaining || refreshing}
+						title="合并重复记忆、淘汰过时条目并重建索引"
+						style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+					>
+						<RefreshCw size={14} className={maintaining ? "spin" : undefined} />
+						<span>{maintaining ? "维护中…" : "维护记忆"}</span>
+					</button>
+					<button
+						type="button"
+						className="button secondary"
 						onClick={() => {
 							onRefresh();
 							void loadHub();
@@ -376,13 +389,26 @@ export function MemorySurface({
 					>
 						<RefreshCw size={14} className={refreshing ? "spin" : undefined} />
 					</button>
-					<button type="button" className="button secondary" aria-expanded={showMemoryManagement} onClick={() => setShowMemoryManagement(value => !value)}>权限与版本</button>
+					<button
+						type="button"
+						className="button secondary"
+						aria-expanded={showMemoryManagement}
+						aria-controls="memory-governance"
+						title="记忆的可见范围、跨智能体授权与历史版本回滚"
+						onClick={() => setShowMemoryManagement(value => !value)}
+					>
+						{showMemoryManagement ? "收起治理" : "记忆治理"}
+					</button>
 					<button type="button" className="button secondary rail-toggle" onClick={onOpenSidebar}>
 						<Menu size={15} />
 					</button>
 				</div>
 			</header>
-			{showMemoryManagement && <MemoryGovernancePanel workspace={workspace ?? ""} />}
+			{showMemoryManagement && (
+				<div id="memory-governance">
+					<MemoryGovernancePanel workspace={workspace ?? ""} />
+				</div>
+			)}
 
 			{notice && (
 				<div
@@ -423,7 +449,7 @@ export function MemorySurface({
 					className={`context-tab ${activeDomain === "knowledge" ? "active" : ""}`}
 				>
 					<BookOpen size={14} />
-					<span>项目知识</span>
+					<span>项目知识 · {meta?.projectCount ?? entries.length}</span>
 				</button>
 				<button
 					type="button"
@@ -446,6 +472,8 @@ export function MemorySurface({
 							onQueryChange={(category, page) => setPersonalMemoryQuery({ category, page })}
 							loading={loadingPersonal}
 						onRefresh={() => void loadPersonalAgentData()}
+						projectMemoryCount={meta?.projectCount ?? entries.length}
+						onShowProjectKnowledge={() => setActiveDomain("knowledge")}
 					/>
 				)}
 

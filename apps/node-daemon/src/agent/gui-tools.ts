@@ -1,15 +1,13 @@
-import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { platform } from "node:os";
 import { join, resolve } from "node:path";
-import { promisify } from "node:util";
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { dataDir } from "../paths.js";
-import { assertActionAuthorizationExecutable, authorizeAction, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
-const execFile = promisify(execFileCallback);
+import { execFileBounded } from "../bounded-io.js";
+import { authorizeAction, claimActionAuthorizationExecutable, digestActionArguments, updateActionAuthorization } from "../authorization-ops.js";
 
 export const GUI_TOOL_INFOS = [
 	{
@@ -188,6 +186,10 @@ export function toPointCoordinates(pixelX: number, pixelY: number, scale: number
 	return { x: Math.round(pixelX / scale), y: Math.round(pixelY / scale) };
 }
 
+export function buildOsascriptArgs(script: string, text?: string): string[] {
+	return text === undefined ? ["-e", script] : ["-e", script, text];
+}
+
 export function createGuiTools(
 	cwd: string,
 	mandateId: string | (() => string),
@@ -202,7 +204,7 @@ export function createGuiTools(
 	};
 	const readScreenScale = async (signal?: AbortSignal): Promise<number> => {
 		try {
-			const { stdout } = await execFile("/usr/bin/osascript", ["-e", buildScreenScaleScript()], { encoding: "utf8", timeout: 5000, ...(signal ? { signal } : {}) });
+			const { stdout } = await execFileBounded("/usr/bin/osascript", ["-e", buildScreenScaleScript()], { timeout: 5000, ...(signal ? { signal } : {}) });
 			return parseScreenScale(stdout);
 		} catch {
 			return 1;
@@ -236,7 +238,7 @@ export function createGuiTools(
 			}
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "Screen capture grant accepted");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 				const dir = join(dataDir, "gui", "screenshots");
 				await mkdir(dir, { recursive: true });
 				const outPath = join(dir, `screenshot-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
@@ -245,7 +247,7 @@ export function createGuiTools(
 					...(params.region ? { region: params.region } : {}),
 					...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
 				});
-				await execFile("/usr/sbin/screencapture", args, { encoding: "utf8", timeout: 8000, signal });
+				await execFileBounded("/usr/sbin/screencapture", args, { timeout: 8000, signal });
 				const info = await stat(outPath);
 				const screenScale = await readScreenScale(signal);
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Captured screenshot to ${outPath}`);
@@ -284,9 +286,9 @@ export function createGuiTools(
 			}
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "UI control grant accepted");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 				const script = buildClickScript(params.x, params.y, params.button ?? "left");
-				await execFile("/usr/bin/osascript", ["-e", script], { encoding: "utf8", timeout: 5000, signal });
+				await execFileBounded("/usr/bin/osascript", ["-e", script], { timeout: 5000, signal });
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Clicked at (${params.x}, ${params.y})`);
 				return {
 					content: [{ type: "text", text: JSON.stringify({ clicked: true, x: params.x, y: params.y, button: params.button ?? "left" }, null, 2) }],
@@ -321,8 +323,8 @@ export function createGuiTools(
 			}
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "UI control grant accepted");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
-				await execFile("/usr/bin/osascript", ["-e", buildKeystrokeScript(), params.text], { encoding: "utf8", timeout: 10000, signal });
+				claimActionAuthorizationExecutable(authorization.authorizationId);
+				await execFileBounded("/usr/bin/osascript", buildOsascriptArgs(buildKeystrokeScript(), params.text), { timeout: 10000, signal });
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Typed ${params.text.length} characters`);
 				return {
 					content: [{ type: "text", text: JSON.stringify({ typed: true, characters: params.text.length }, null, 2) }],
@@ -364,8 +366,8 @@ export function createGuiTools(
 			try {
 				const script = buildKeyScript(params.key, params.modifiers ?? []);
 				updateActionAuthorization(authorization.authorizationId, "authorized", "UI control grant accepted");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
-				await execFile("/usr/bin/osascript", ["-e", script], { encoding: "utf8", timeout: 5000, signal });
+				claimActionAuthorizationExecutable(authorization.authorizationId);
+				await execFileBounded("/usr/bin/osascript", ["-e", script], { timeout: 5000, signal });
 				updateActionAuthorization(authorization.authorizationId, "succeeded", `Pressed ${params.key}`);
 				return {
 					content: [{ type: "text", text: JSON.stringify({ pressed: true, key: params.key }, null, 2) }],

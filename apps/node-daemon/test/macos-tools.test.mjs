@@ -18,7 +18,9 @@ test("macos tools enforce mandate authorization, approval gates, and proactive m
 	const isolated = await mkdtemp(join(tmpdir(), "aether-macos-tools-test-"));
 	const dataDir = join(isolated, "data");
 	const workspace = join(isolated, "workspace");
+	const previousHome = process.env.HOME;
 	process.env.AETHER_DIR = dataDir;
+	process.env.HOME = isolated;
 	try {
 		vi.resetModules();
 		await Promise.all([mkdir(dataDir, { recursive: true }), mkdir(workspace, { recursive: true })]);
@@ -93,6 +95,7 @@ test("macos tools enforce mandate authorization, approval gates, and proactive m
 		assert.equal(blockedByCooldown, false);
 	} finally {
 		delete process.env.AETHER_DIR;
+		if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
 		await rm(isolated, { recursive: true, force: true });
 	}
 });

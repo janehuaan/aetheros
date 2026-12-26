@@ -2,7 +2,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { TurnProgressRow } from "./turn-progress-row";
+import { SPINNER_VERBS } from "../../../lib/spinner-verbs";
 import { initialTurnProgress } from "../../../lib/turn-progress";
+
+/** Verbs rotate, so the row asserts pool membership, not an exact word. */
+function fromPool(label: string, pool: readonly string[]): boolean {
+	return pool.some((word) => label.includes(word));
+}
 
 /**
  * 进度条是「用户判断 Agent 是不是卡住了」的唯一界面，所以这里不只测 reducer，
@@ -19,7 +25,8 @@ describe("TurnProgressRow", () => {
 			lastEventAt: Date.now() - 12_000,
 		};
 		const html = renderToStaticMarkup(createElement(TurnProgressRow, { progress, isWorking: true }));
-		expect(html).toContain("Executing...");
+		// The verb rotates from the tool pool; the tool name lives in the message stream.
+		expect(fromPool(html.match(/<span class="agent-runtime-badge-verb">([^<]+)/)?.[1] ?? "", SPINNER_VERBS.tool)).toBe(true);
 		expect(html).toContain("第 8 次工具调用");
 		expect(html).toMatch(/\d+s 无新进展/);
 	});
@@ -44,7 +51,7 @@ describe("TurnProgressRow", () => {
 			lastEventAt: Date.now() - 1_000,
 		};
 		const html = renderToStaticMarkup(createElement(TurnProgressRow, { progress, isWorking: true }));
-		expect(html).toContain("Illuminating...");
+		expect(fromPool(html.match(/<span class="agent-runtime-badge-verb">([^<]+)/)?.[1] ?? "", SPINNER_VERBS.thinking)).toBe(true);
 		expect(html).toContain("结合执行结果深入思考中…");
 	});
 

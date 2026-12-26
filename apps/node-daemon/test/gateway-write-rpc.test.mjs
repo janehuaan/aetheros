@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
+import { trackSpawnedDaemon } from "./helpers/isolated-daemon.mjs";
 
 function request(socketPath, payload) {
 	return new Promise((resolve, reject) => {
@@ -73,11 +74,11 @@ test("write gateway requires a session approval and records the completed scoped
 		mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelServer.address().port}/v1`, apiKey: "test-key", models: [{ id: "gateway-write-model" }] },
 	} }));
 	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/gateway-write-model", jev: { defenseMode: "confirm_all" } }));
-	const startDaemon = () => spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+	const startDaemon = () => trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 		cwd: process.cwd(),
 		env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 		stdio: ["ignore", "ignore", "pipe"],
-	});
+	}))
 	let daemon = startDaemon();
 	let stderr = "";
 	daemon.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk.toString("utf8")}`.slice(-8000); });

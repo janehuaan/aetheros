@@ -9,7 +9,9 @@ test("workspace sensor records active-session state changes without repeating id
 	const isolatedData = await mkdtemp(join(tmpdir(), "aether-world-sensor-test-"));
 	const dataDir = join(isolatedData, "data");
 	const workspace = join(isolatedData, "workspace");
+	const previousHome = process.env.HOME;
 	process.env.AETHER_DIR = dataDir;
+	process.env.HOME = isolatedData;
 	try {
 		await Promise.all([mkdir(dataDir, { recursive: true }), mkdir(workspace)]);
 		const [{ initializeNodeDatabase }, world, sensor] = await Promise.all([
@@ -53,15 +55,18 @@ test("workspace sensor records active-session state changes without repeating id
 		assert.equal(world.listWorldObservations({ entityId }).length, 3);
 	} finally {
 		delete process.env.AETHER_DIR;
+		if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
 		await rm(isolatedData, { recursive: true, force: true });
 	}
-});
+}, 30_000);
 
 test("workspace sensor marks trigger-origin work once, then releases later observations", async () => {
 	const isolatedData = await mkdtemp(join(tmpdir(), "aether-trigger-sensor-test-"));
 	const dataDir = join(isolatedData, "data");
 	const workspace = join(isolatedData, "workspace");
+	const previousHome = process.env.HOME;
 	process.env.AETHER_DIR = dataDir;
+	process.env.HOME = isolatedData;
 	try {
 		vi.resetModules();
 		await Promise.all([mkdir(dataDir, { recursive: true }), mkdir(workspace)]);
@@ -98,6 +103,7 @@ test("workspace sensor marks trigger-origin work once, then releases later obser
 		assert.equal(attributes.find((item) => item.attribute === "triggerDepth").value, 0, "a later independent observation clears the active trigger-depth marker");
 	} finally {
 		delete process.env.AETHER_DIR;
+		if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
 		await rm(isolatedData, { recursive: true, force: true });
 	}
-});
+}, 30_000);

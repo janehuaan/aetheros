@@ -58,6 +58,7 @@ export const MAX_TURN_TIME_BUDGET_SECS = 6 * 60 * 60;
 export interface AppSettings {
 	piPermissionMode?: "bypass" | "workspace";
 	theme?: "system" | "dark" | "light";
+	/** Native material hint sent with set_native_theme; "fog" enables under-window vibrancy / acrylic. */
 	themeFlavor?: string;
 	defaultProvider?: string;
 	defaultModel?: string;

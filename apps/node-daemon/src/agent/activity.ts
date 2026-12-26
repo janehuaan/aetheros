@@ -35,11 +35,21 @@ export type AgentActivity = {
 };
 
 const MAX_EVENTS = 40;
+const MAX_ACTIVITIES = 200;
 const activities = new Map<string, AgentActivity>();
 
 function entry(sessionId: string): AgentActivity {
 	const existing = activities.get(sessionId);
-	if (existing) return existing;
+	if (existing) {
+		// Refresh recency so the cap evicts the least recently active session, not the oldest key.
+		activities.delete(sessionId);
+		activities.set(sessionId, existing);
+		return existing;
+	}
+	if (activities.size >= MAX_ACTIVITIES) {
+		const oldest = activities.keys().next().value;
+		if (oldest !== undefined) activities.delete(oldest);
+	}
 	const created: AgentActivity = { phase: "idle", updatedAt: Date.now(), events: [] };
 	activities.set(sessionId, created);
 	return created;

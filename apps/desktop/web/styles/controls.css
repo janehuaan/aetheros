@@ -168,3 +168,292 @@
 .superagent-new-ticket-row button:disabled { cursor: default; opacity: 0.5; }
 .superagent-new-ticket-notice { margin: 0; font-size: 11px; color: var(--text-secondary); line-height: 1.5; }
 .superagent-new-ticket-notice.is-error { color: #ef4444; }
+
+/* ── /btw side-agent progress ────────────────────────────────────────────── */
+.btw-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	width: min(840px, 100%);
+	margin: 0 auto 8px;
+	box-sizing: border-box;
+}
+
+.btw-run {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px 10px;
+	border: 1px solid var(--border);
+	border-left: 3px solid var(--accent);
+	border-radius: 10px;
+	background: var(--bg-elevated);
+}
+
+.btw-run.is-done { border-left-color: var(--ok); }
+.btw-run.is-failed { border-left-color: var(--danger); }
+
+.btw-run-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	font-size: 12px;
+}
+
+.btw-run-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	background: var(--accent);
+	flex: 0 0 auto;
+}
+
+.btw-run.is-done .btw-run-dot { background: var(--ok); }
+.btw-run.is-failed .btw-run-dot { background: var(--danger); }
+
+.btw-run-task {
+	flex: 1 1 auto;
+	min-width: 0;
+	color: var(--text-secondary);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.btw-run-status {
+	flex: 0 0 auto;
+	font-size: 11px;
+	color: var(--text-tertiary);
+}
+
+.btw-run-close {
+	border: 0;
+	background: transparent;
+	color: var(--text-tertiary);
+	cursor: pointer;
+	padding: 2px;
+	display: inline-flex;
+}
+
+.btw-steps {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	max-height: 120px;
+	overflow: auto;
+	font-size: 11.5px;
+	color: var(--text-secondary);
+}
+
+.btw-steps li::before {
+	content: "·";
+	margin-right: 6px;
+	color: var(--text-tertiary);
+}
+
+.btw-run-hint {
+	font-size: 11.5px;
+	color: var(--text-tertiary);
+}
+
+.btw-run-hint.is-error { color: var(--danger); }
+
+.btw-run-action {
+	border: 1px solid var(--border);
+	background: var(--bg);
+	color: var(--text-secondary);
+	font-family: inherit;
+	font-size: 11px;
+	padding: 2px 8px;
+	border-radius: 6px;
+	cursor: pointer;
+	flex: 0 0 auto;
+}
+
+.btw-run-action:hover {
+	border-color: var(--accent);
+	color: var(--accent);
+}
+
+.btw-transcript {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	max-height: 220px;
+	overflow: auto;
+	padding: 2px 0;
+}
+
+.btw-step {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	font-size: 11.5px;
+	color: var(--text-secondary);
+	padding: 3px 0;
+	border-bottom: 1px solid var(--border-subtle);
+}
+
+.btw-step:last-child { border-bottom: 0; }
+
+.btw-step-title {
+	font-weight: 550;
+	color: var(--text);
+}
+
+.btw-step.is-tool_start .btw-step-title::before { content: "▸ "; color: var(--accent); }
+.btw-step.is-tool_end .btw-step-title::before { content: "✓ "; color: var(--ok); }
+.btw-step.is-tool_end.is-error .btw-step-title::before { content: "✗ "; color: var(--danger); }
+.btw-step.is-message .btw-step-title::before { content: "💬 "; }
+
+.btw-step-detail {
+	margin: 0;
+	padding: 4px 8px;
+	border-radius: 6px;
+	background: var(--bg-muted);
+	color: var(--text-secondary);
+	font-family: var(--font-mono, ui-monospace, monospace);
+	font-size: 10.5px;
+	line-height: 1.45;
+	white-space: pre-wrap;
+	word-break: break-word;
+	max-height: 110px;
+	overflow: auto;
+}
+
+.btw-summary {
+	font-size: 11.5px;
+	color: var(--text-secondary);
+}
+
+.btw-summary summary {
+	cursor: pointer;
+	color: var(--accent);
+}
+
+.btw-summary pre {
+	margin: 6px 0 0;
+	padding: 6px 8px;
+	border-radius: 6px;
+	background: var(--bg-muted);
+	font-family: var(--font-mono, ui-monospace, monospace);
+	font-size: 10.5px;
+	white-space: pre-wrap;
+	max-height: 220px;
+	overflow: auto;
+}
+
+/* ── Subagent task tree ─────────────────────────────────────────────────── */
+.subagent-tree-panel {
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--bg-elevated);
+	width: min(840px, 100%);
+	margin: 0 auto 8px;
+	box-sizing: border-box;
+	overflow: hidden;
+}
+
+.subagent-tree-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 9px 12px;
+	border-bottom: 1px solid var(--border-subtle);
+	font-size: 12px;
+	font-weight: 650;
+	color: var(--text-secondary);
+}
+
+.subagent-tree-count { font-size: 11px; font-weight: 400; color: var(--text-tertiary); }
+
+.subagent-task { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); }
+.subagent-task:last-child { border-bottom: 0; }
+
+.subagent-task-head { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 12px; }
+.subagent-task-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--accent); flex: 0 0 auto; }
+.subagent-task.is-done .subagent-task-dot { background: var(--ok); }
+.subagent-task.is-failed .subagent-task-dot { background: var(--danger); }
+.subagent-task-kind { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; background: var(--bg-muted); color: var(--text-tertiary); font-size: 10.5px; }
+.subagent-task-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 550; }
+.subagent-task-status { flex: 0 0 auto; color: var(--text-tertiary); font-size: 11px; }
+
+.subagent-task-nodes { list-style: none; margin: 6px 0 0 12px; padding: 0 0 0 10px; border-left: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 3px; max-height: 96px; overflow-y: auto; }
+.subagent-task-nodes li { font-size: 11.5px; color: var(--text-secondary); }
+.subagent-task-nodes li::before { content: "·"; margin-right: 6px; color: var(--text-tertiary); }
+.subagent-task-nodes li.is-error { color: var(--danger); }
+.subagent-node-title { word-break: break-word; }
+.subagent-task-nodes details { margin: 2px 0 2px 8px; }
+.subagent-task-nodes summary { cursor: pointer; color: var(--accent); font-size: 10.5px; }
+.subagent-task-nodes pre { margin: 4px 0 0; padding: 5px 7px; border-radius: 6px; background: var(--bg-muted); font-size: 10px; max-height: 120px; overflow: auto; white-space: pre-wrap; }
+
+/* ── Structured agent plan ─────────────────────────────────────────────── */
+.agent-plan-panel {
+	border: 1px solid var(--accent-border, var(--border));
+	border-radius: 12px;
+	background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-elevated));
+	width: min(840px, 100%);
+	margin: 0 auto 8px;
+	padding: 10px 14px 11px;
+	box-sizing: border-box;
+}
+
+.agent-plan-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 12px;
+	font-weight: 650;
+	color: var(--text-secondary);
+}
+
+.agent-plan-progress {
+	font-size: 11px;
+	font-weight: 500;
+	color: var(--text-tertiary);
+}
+
+.agent-plan-head .btw-run-close { margin-left: auto; }
+
+.agent-plan-note { margin-top: 4px; font-size: 11.5px; color: var(--text-tertiary); }
+
+.agent-plan-steps {
+	list-style: none;
+	margin: 7px 0 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 12px;
+}
+
+.agent-plan-steps li { display: flex; align-items: flex-start; gap: 7px; color: var(--text-secondary); }
+.agent-plan-steps li.is-in_progress { color: var(--text); font-weight: 550; }
+.agent-plan-steps li.is-completed { color: var(--text-tertiary); text-decoration: line-through; }
+.agent-plan-mark { width: 14px; flex: 0 0 14px; text-align: center; color: var(--accent); }
+.agent-plan-steps li.is-completed .agent-plan-mark { color: var(--ok); }
+
+.agent-plan-index {
+	flex: 0 0 auto;
+	color: var(--text-tertiary);
+	font-variant-numeric: tabular-nums;
+	font-size: 11px;
+	padding-top: 1px;
+}
+
+.agent-plan-panel {
+	box-shadow: var(--shadow-soft);
+}
+
+.agent-plan-note {
+	padding: 6px 8px;
+	border-radius: 7px;
+	background: color-mix(in srgb, var(--accent-soft) 40%, transparent);
+	color: var(--text-secondary);
+	line-height: 1.45;
+}

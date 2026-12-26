@@ -32,7 +32,7 @@ describe("Ambient Desktop Perception & Session ID Guard", () => {
 	});
 
 	it("classifies clipboard content accurately across error, url, code, foreign, and plain text", () => {
-		expect(classifyClipboardText("https://github.com/janehuaan/OpenPI")).toBe("url");
+		expect(classifyClipboardText("https://github.com/janehuaan/aetheros")).toBe("url");
 		expect(classifyClipboardText("TypeError: Cannot read properties of undefined (reading 'id')\n  at App.tsx:42:10")).toBe("error");
 		expect(classifyClipboardText("export function foo(x: number) { return x + 1; }")).toBe("code");
 		expect(

@@ -62,3 +62,33 @@ test("the call timer reports time-to-first-byte apart from the provider's total"
 	assert.equal(timer.calls().length, 1);
 	assert.equal(timer.flags().retries, 1);
 });
+
+test("the call timer blames the daemon for the gap between two provider calls", async () => {
+	const { createTurnCallTimer } = await import("../dist/agent/turn-audit.js");
+	const timer = createTurnCallTimer();
+	// Timestamps are passed in so the assertion is about arithmetic, not about how fast CI is.
+	timer.observe({ type: "turn_start" }, 1_000);
+	timer.observe({ type: "message_update" }, 1_600);
+	timer.observe({ type: "message_end", message: { role: "assistant", durationMs: 1_000, stopReason: "toolUse" } }, 2_000);
+	// Provider finished at 2_000; the next request only leaves at 2_700, so 700ms is ours.
+	timer.observe({ type: "turn_start" }, 2_700);
+	timer.observe({ type: "message_end", message: { role: "assistant", durationMs: 500, stopReason: "stop" } }, 3_200);
+
+	const [first, second] = timer.calls();
+	assert.equal(first.preCallMs, undefined, "the first call has no predecessor to blame");
+	assert.equal(first.ttftMs, 600, "time to first byte is separated from the provider total");
+	assert.equal(second.preCallMs, 700, "the gap after the previous answer is daemon work, not provider time");
+	assert.equal(second.totalMs, 500);
+});
+
+test("server-side time that starts during a call is not counted against the daemon", async () => {
+	const { createTurnCallTimer } = await import("../dist/agent/turn-audit.js");
+	const timer = createTurnCallTimer();
+	timer.observe({ type: "turn_start" }, 0);
+	// The provider says the call took 6s, but our own clock only saw 4s of it.
+	timer.observe({ type: "message_end", message: { role: "assistant", durationMs: 6_000, stopReason: "toolUse" } }, 4_000);
+	timer.observe({ type: "turn_start" }, 4_000);
+	timer.observe({ type: "message_end", message: { role: "assistant", durationMs: 100, stopReason: "stop" } }, 4_100);
+	const second = timer.calls()[1];
+	assert.equal(second.preCallMs, undefined, "overlapping estimates must not produce a negative daemon gap");
+});

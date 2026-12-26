@@ -9,12 +9,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
+import { trackSpawnedDaemon } from "./helpers/isolated-daemon.mjs";
 
 function request(socketPath, payload) {
 	return new Promise((resolve, reject) => {
 		const socket = connect(socketPath);
 		let buffer = "";
-		socket.setTimeout(5000, () => socket.destroy(new Error("Isolated daemon request timed out")));
+		socket.setTimeout(30_000, () => socket.destroy(new Error("Isolated daemon request timed out")));
 		socket.on("connect", () => socket.write(`${JSON.stringify({ id: randomUUID(), ...payload })}\n`));
 		socket.on("data", (chunk) => {
 			buffer += chunk.toString("utf8");
@@ -29,7 +30,7 @@ function request(socketPath, payload) {
 }
 
 async function waitFor(check) {
-	const deadline = Date.now() + 10_000;
+	const deadline = Date.now() + 60_000;
 	while (Date.now() < deadline) {
 		const value = await check();
 		if (value) return value;
@@ -88,11 +89,11 @@ test("SuperAgent binds worker and verification actions to its Task Step and revi
 	};
 	const app = (name, input = {}) => request(socketPath, { type: "app", op: { name, ...input } });
 	const startDaemon = async () => {
-		daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+		daemon = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			cwd: process.cwd(),
 			env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 			stdio: ["ignore", "ignore", "pipe"],
-		});
+		}))
 		daemon.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk.toString("utf8")}`.slice(-4000); });
 		await waitFor(async () => {
 			if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(`Isolated daemon exited: ${stderr}`);

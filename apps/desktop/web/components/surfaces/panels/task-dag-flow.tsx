@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../../api";
 import type { TaskDefinition, TaskRun, TaskStepDefinition, TaskStepRun } from "../../../types";
 import { AlertCircle, Check, Clock3, RefreshCw, X, Zap } from "../../icons.tsx";
+import { formatDate, statusLabel } from "../../../lib/helpers";
 
 export interface TaskDagFlowProps {
 	task: TaskDefinition;
@@ -104,6 +105,7 @@ export function TaskDagFlow({ task, run, stepRuns: suppliedStepRuns }: TaskDagFl
 	};
 
 	// Standard lifecycle stages for single-prompt tasks
+	const isCommandTask = (task.schedule as { action?: string })?.action === "command";
 	const canonicalStages = useMemo(() => {
 		const isRunning = run?.status === "running";
 		const isSucceeded = run?.status === "succeeded";
@@ -120,18 +122,18 @@ export function TaskDagFlow({ task, run, stepRuns: suppliedStepRuns }: TaskDagFl
 			},
 			{
 				id: "execute",
-				title: "Agent 执行",
-				desc: run ? `整体运行状态：${run.status}` : "等待任务运行",
+				title: isCommandTask ? "命令执行" : "Agent 执行",
+				desc: run ? `整体运行状态：${statusLabel(run.status)}` : "等待任务运行",
 				status: isRunning ? "running" : isSucceeded ? "succeeded" : isFailed ? "failed" : isCancelled ? "cancelled" : "pending",
 			},
 			{
 				id: "receipt",
 				title: "运行回执",
-				desc: run?.finishedAt ? `结束时间：${run.finishedAt}` : run?.result || run?.error ? "结果已记录" : "等待最终回执",
+				desc: run?.finishedAt ? `结束时间：${formatDate(run.finishedAt)}` : run?.result || run?.error ? "结果已记录" : "等待最终回执",
 				status: isFinished ? (isFailed ? "failed" : isCancelled ? "cancelled" : "succeeded") : "pending",
 			},
 		];
-	}, [task, run]);
+	}, [task, run, isCommandTask]);
 
 	return (
 		<div className="task-dag-flow-container">
@@ -141,7 +143,7 @@ export function TaskDagFlow({ task, run, stepRuns: suppliedStepRuns }: TaskDagFl
 					<strong>{hasSteps ? "步骤依赖流程图 (DAG Flow)" : "任务生命周期流水线 (Pipeline)"}</strong>
 				</div>
 				<span className="task-dag-flow-badge">
-					{hasSteps ? `${nodes.length} 个执行步骤` : "标准自主循环"}
+					{hasSteps ? `${nodes.length} 个执行步骤` : isCommandTask ? "本地命令任务" : "标准自主循环"}
 				</span>
 			</div>
 

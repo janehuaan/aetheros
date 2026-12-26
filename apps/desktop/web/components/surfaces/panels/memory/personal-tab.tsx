@@ -50,6 +50,8 @@ export function PersonalTab({
 	onQueryChange,
 	loading,
 	onRefresh,
+	projectMemoryCount = 0,
+	onShowProjectKnowledge,
 }: {
 	memories: PersonalMemoryRecord[];
 	total: number;
@@ -58,6 +60,8 @@ export function PersonalTab({
 	onQueryChange: (category: string, page: number) => void;
 	loading: boolean;
 	onRefresh: () => void;
+	projectMemoryCount?: number;
+	onShowProjectKnowledge?: () => void;
 }) {
 	const categoryFilter = category;
 	const [showNewMemory, setShowNewMemory] = useState(false);
@@ -549,8 +553,18 @@ export function PersonalTab({
 
 			{/* Memory Cards */}
 				{visibleMemories.length === 0 ? (
-				<div className="glass-card" style={{ padding: 32, textAlign: "center", color: "var(--text-secondary)" }}>
-					暂无此分类的结构化记忆。可以在此手动添加，或等待 Agent 在对话中自适应沉淀。
+				<div className="glass-card" style={{ padding: 32, textAlign: "center", color: "var(--text-secondary)", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+					<span>暂无此分类的结构化记忆。可以在此手动添加，或等待 Agent 在对话中自适应沉淀。</span>
+					{projectMemoryCount > 0 && (
+						<span style={{ fontSize: 12.5 }}>
+							历史对话沉淀在「项目知识」中（当前工作区 {projectMemoryCount} 条）。
+							{onShowProjectKnowledge && (
+								<button type="button" className="button secondary" style={{ marginLeft: 8 }} onClick={onShowProjectKnowledge}>
+									查看项目知识
+								</button>
+							)}
+						</span>
+					)}
 				</div>
 			) : (
 				<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 12 }}>

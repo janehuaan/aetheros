@@ -31,6 +31,10 @@ export async function executeRuntimeTriggerAction(event: RuntimeEvent): Promise<
 				ruleRevision: typeof firing.ruleRevision === "number" ? firing.ruleRevision : undefined,
 				action, sourceTopic: String(firing.sourceTopic ?? ""),
 				sourcePayload: firing.sourcePayload && typeof firing.sourcePayload === "object" && !Array.isArray(firing.sourcePayload) ? firing.sourcePayload as Record<string, unknown> : {},
+				// Rules are configured by the local user, so the firing carries that user's intent —
+				// distinct from a trigger sourced from an external channel, which must go through the
+				// two-level admission as an inferred candidate instead of becoming a ticket directly.
+				actorVerified: true,
 			},
 		);
 	} catch (error) {

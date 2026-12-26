@@ -27,7 +27,7 @@ test("Node database migrations adopt legacy tables, add revision/epoch, and adva
 		await database.initializeNodeDatabase();
 		assert.equal(database.getDaemonEpoch(), 1);
 		let migrated = new DatabaseSync(paths.databasePath, { readOnly: true });
-		assert.equal(Number(migrated.prepare("PRAGMA user_version").get().user_version), 24);
+		assert.equal(Number(migrated.prepare("PRAGMA user_version").get().user_version), 29);
 		assert.deepEqual(migrated.prepare("SELECT version,name FROM schema_migrations ORDER BY version").all().map((row) => ({ ...row })), [
 			{ version: 1, name: "node-daemon-baseline" },
 			{ version: 2, name: "core-revision-epoch" },
@@ -53,6 +53,11 @@ test("Node database migrations adopt legacy tables, add revision/epoch, and adva
 			{ version: 22, name: "conversation-event-trace" },
 			{ version: 23, name: "mem-engine-graph-and-evolution" },
 			{ version: 24, name: "extension-grant-per-scope" },
+			{ version: 25, name: "memory-schema-v2" },
+			{ version: 26, name: "file_approval_content_snapshot" },
+			{ version: 27, name: "approval_consumption_and_remember_ttl" },
+			{ version: 28, name: "durable_approval_inbox" },
+			{ version: 29, name: "approval_resume_reusable" },
 		]);
 		assert.ok(migrated.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='task_run_events'").get());
 		assert.ok(migrated.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_trace_events'").get());
@@ -90,7 +95,7 @@ test("Node database migrations adopt legacy tables, add revision/epoch, and adva
 		await database.initializeNodeDatabase();
 		assert.equal(database.getDaemonEpoch(), 2);
 		migrated = new DatabaseSync(paths.databasePath, { readOnly: true });
-		assert.equal(migrated.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get().count, 24);
+		assert.equal(migrated.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get().count, 29);
 		migrated.close();
 
 		const version19 = new DatabaseSync(paths.databasePath);
@@ -99,7 +104,7 @@ test("Node database migrations adopt legacy tables, add revision/epoch, and adva
 		version19.close();
 		await database.initializeNodeDatabase();
 		const upgradedPrincipals = new DatabaseSync(paths.databasePath, { readOnly: true });
-		assert.equal(Number(upgradedPrincipals.prepare("PRAGMA user_version").get().user_version), 24);
+		assert.equal(Number(upgradedPrincipals.prepare("PRAGMA user_version").get().user_version), 29);
 		assert.equal(upgradedPrincipals.prepare("SELECT display_name AS displayName FROM security_principals WHERE id='pi-worker'").get().displayName, "Pi Worker");
 		upgradedPrincipals.close();
 

@@ -12,6 +12,8 @@ import {
 	type SuperagentAdmissionContext,
 	type SuperagentQueuedTicket,
 	type SuperagentRepositoryPort,
+	admitSuperagentCandidate,
+	promoteSuperagentCandidate,
 } from "@aether/superagent";
 
 function open(readOnly = false): DatabaseSync {
@@ -79,6 +81,11 @@ export function createSuperagentSqliteRepository(): SuperagentRepositoryPort {
 					db.prepare(`INSERT INTO work_tickets(id,trigger_id,source,thread_id,title,mandate_json,state,assignment_state,cwd,session_id,created_at,updated_at,epoch)
 						VALUES(?,?,?,?,?,?,'open','queued',?,?,?,?,?)`)
 						.run(input.ticketId, input.ticketId, "desktop", input.threadId, input.title, JSON.stringify(mandate), input.cwd, `superagent-worker-${input.ticketId}`, input.createdAt, input.createdAt, daemonEpoch(db));
+					// The journal of where a ticket came from. `work_ticket_origins` records the workspace
+					// (repository) that owns the ticket; `work_input_origins` is reserved for follow-up
+					// inputs, which are the only rows `work_inputs` ever holds — the initial submission
+					// lives in the trigger payload, so there is no input row to reference here.
+					db.prepare("INSERT OR IGNORE INTO work_ticket_origins(ticket_id,repository) VALUES(?,?)").run(input.ticketId, input.cwd);
 					const runtime = insertTicketTaskRuntime(db, { ticketId: input.ticketId, title: input.title, prompt: input.text, cwd: input.cwd, createdAt: input.createdAt, epoch: daemonEpoch(db) });
 					db.prepare(`INSERT INTO work_assignments(id,ticket_id,executor,profile_id,session_id,cwd,state,created_at,updated_at,task_id,task_run_id)
 						VALUES(?,?,'pi',?,?,?,'queued',?,?,?,?)`)
@@ -115,6 +122,51 @@ export function createSuperagentSqliteRepository(): SuperagentRepositoryPort {
 			const db = open();
 			try { db.exec("BEGIN IMMEDIATE"); const changed = reviewSuperagentEvaluation(db, id, dismiss); db.exec("COMMIT"); return changed; }
 			catch (error) { try { db.exec("ROLLBACK"); } catch { /* already rolled back */ } throw error; }
+			finally { db.close(); }
+		},
+		admitCandidate(candidate) {
+			assertNodeWritesEnabled();
+			const db = open();
+			try {
+				db.exec("BEGIN IMMEDIATE");
+				const result = admitSuperagentCandidate(db, candidate);
+				db.prepare("INSERT INTO work_effects(kind,target,state,due_at) VALUES('eval',?,'pending',0) ON CONFLICT(kind,target) DO NOTHING").run(result.evaluationId);
+				db.exec("COMMIT"); return result;
+			}
+			catch (error) { try { db.exec("ROLLBACK"); } catch { /* already closed */ } throw error; }
+			finally { db.close(); }
+		},
+		promoteCandidate(id, admission) {
+			assertNodeWritesEnabled();
+			const db = open();
+			try {
+				db.exec("BEGIN IMMEDIATE");
+				promoteSuperagentCandidate(db, id, admission);
+				// The ticket write happens on THIS connection, inside THIS transaction. Reusing
+				// `admitTicket` here would deadlock: it opens a second connection and starts its own
+				// BEGIN IMMEDIATE while this transaction still holds the write lock.
+				const evaluation = db.prepare("SELECT thread_id AS threadId,policy_json AS policyJson,policy_revision AS policyRevision,source FROM work_evaluations WHERE id=?").get(id) as { threadId: string; policyJson: string; policyRevision: number; source: string };
+				const payload = JSON.parse(evaluation.policyJson) as { text: string; title: string; profileId: string; cwd: string; matchedRules?: string[] };
+				// The mandate distinguishes a human-verified promotion from a bare runtime trigger, and
+				// carries the evaluation's own policy revision and rule provenance so the admission can
+				// be audited back to the rule that produced the candidate.
+				const mandate = {
+					source: "promoted_candidate", trigger_id: id, actor: "local-user", scope: payload.text,
+					policy_revision: evaluation.policyRevision, matched_rules: payload.matchedRules ?? [],
+					promoted_from_source: evaluation.source,
+				};
+				db.prepare(`INSERT INTO work_tickets(id,trigger_id,source,thread_id,title,mandate_json,state,assignment_state,cwd,session_id,created_at,updated_at,epoch)
+					VALUES(?,?,?,?,?,?,'open','queued',?,?,?,?,?)`)
+					.run(admission.ticketId, id, "promoted_candidate", evaluation.threadId, payload.title, JSON.stringify(mandate), payload.cwd, `superagent-worker-${admission.ticketId}`, admission.createdAt, admission.createdAt, daemonEpoch(db));
+				const runtime = insertTicketTaskRuntime(db, { ticketId: admission.ticketId, title: payload.title, prompt: payload.text, cwd: payload.cwd, createdAt: admission.createdAt, epoch: daemonEpoch(db) });
+				db.prepare(`INSERT INTO work_assignments(id,ticket_id,executor,profile_id,session_id,cwd,state,created_at,updated_at,task_id,task_run_id)
+					VALUES(?,?,'pi',?,?,?,'queued',?,?,?,?)`)
+					.run(admission.assignmentId, admission.ticketId, payload.profileId, `superagent-worker-${admission.ticketId}`, payload.cwd, admission.createdAt, admission.createdAt, runtime.taskId, runtime.runId);
+				db.prepare("INSERT INTO key_values(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+					.run(`superagent:progress:${admission.ticketId}`, JSON.stringify({ phase: "排队中", message: "已核验的候选工单进入队列", status: "queued", updatedAt: admission.createdAt }), admission.createdAt);
+				db.exec("COMMIT"); return { duplicate: false, ticket: { id: admission.ticketId, title: payload.title } };
+			}
+			catch (error) { try { db.exec("ROLLBACK"); } catch { /* already closed */ } throw error; }
 			finally { db.close(); }
 		},
 		acknowledgeNotification(sequence, threadId) {

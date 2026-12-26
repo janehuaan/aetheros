@@ -402,7 +402,19 @@ export function advanceTaskSchedule(taskId: string, from = new Date()): string |
 }
 
 /** Atomically persists a Pi manual run; an already running task is coalesced. */
-export function claimTaskRun(taskId: string, trigger = "manual"): { run: Record<string, unknown>; isNew: boolean } {
+/**
+ * Runs left `queued` when the daemon stopped before claiming them (crash between admission and
+ * dispatch). Without this they sat in the queue forever: `claimTaskRun` reported them as existing
+ * rather than new, and the scheduler only started workers for new runs.
+ */
+export function listQueuedTaskRuns(): Array<{ taskId: string; runId: string; trigger: string }> {
+	const db = openDatabase(true);
+	try {
+		return (db.prepare("SELECT task_id AS taskId,id AS runId,trigger FROM task_runs WHERE status='queued' ORDER BY created_at ASC").all() as Array<{ taskId: string; runId: string; trigger: string }>);
+	} finally { db.close(); }
+}
+
+export function claimTaskRun(taskId: string, trigger = "manual"): { run: Record<string, unknown>; isNew: boolean; claimedFromQueue: boolean } {
 	assertNodeWritesEnabled();
 	if (!taskId) throw new Error("Missing taskId");
 	if (trigger !== "manual" && trigger !== "scheduled" && trigger !== "superagent") throw new Error("Invalid task run trigger");
@@ -426,9 +438,9 @@ export function claimTaskRun(taskId: string, trigger = "manual"): { run: Record<
 				const run = db.prepare(`SELECT id,task_id AS taskId,status,trigger,created_at AS createdAt,started_at AS startedAt,
 					finished_at AS finishedAt,exit_code AS exitCode,result,error,attempt,revision,epoch,
 					resume_from_run_id AS resumeFromRunId FROM task_runs WHERE id=?`).get(existing.id) as Record<string, unknown>;
-				db.exec("COMMIT"); return { run, isNew: true };
+				db.exec("COMMIT"); return { run, isNew: true, claimedFromQueue: true };
 			}
-			if (existing) { db.exec("COMMIT"); return { run: existing, isNew: false }; }
+			if (existing) { db.exec("COMMIT"); return { run: existing, isNew: false, claimedFromQueue: false }; }
 			const id = `run-${randomUUID()}`;
 			db.prepare(`INSERT INTO task_runs (id,task_id,status,trigger,created_at,started_at,finished_at,exit_code,result,error,attempt,revision,epoch)
 				VALUES (?, ?, 'running', ?, ?, ?, NULL, NULL, NULL, NULL, 1, 1, ?)`).run(id, taskId, trigger, now, now, getDaemonEpoch());
@@ -437,7 +449,7 @@ export function claimTaskRun(taskId: string, trigger = "manual"): { run: Record<
 				resume_from_run_id AS resumeFromRunId
 				FROM task_runs WHERE id = ?`).get(id) as Record<string, unknown>;
 			db.exec("COMMIT");
-			return { run, isNew: true };
+			return { run, isNew: true, claimedFromQueue: true };
 		} catch (error) {
 			db.exec("ROLLBACK");
 			throw error;

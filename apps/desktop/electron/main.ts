@@ -99,6 +99,8 @@ const eventChannels = new Set([
 const listeners = new WindowChannelRegistry();
 const registeredListenerSenders = new Set<number>();
 const conversationSockets = new Map<string, Socket>();
+/** Last per-session event sequence seen by this process, used to resume after a reconnect. */
+const conversationLastSeq = new Map<string, number>();
 const subscriptionAcks = new Map<string, Promise<boolean>>();
 let globalStreamTimer: NodeJS.Timeout | undefined;
 const pendingJevConfirmations = new Map<string, { instanceId: string; event: Record<string, unknown> }>();
@@ -933,6 +935,8 @@ async function captureAmbientScreen(): Promise<{ mimeType: string; data: string;
 	}
 }
 let daemon: ChildProcess | undefined;
+/** Children this process terminated on purpose; their exit is not a crash. */
+const retiringChildren = new WeakSet<ChildProcess>();
 let daemonStatus: "connected" | "reconnecting" | "disconnected" = "disconnected";
 let daemonReady: Promise<void> = Promise.resolve();
 let daemonSupervisor: ReturnType<typeof createDaemonSupervisor>;
@@ -1034,8 +1038,12 @@ async function requestDaemon(type: string, fields: Record<string, unknown> = {},
 				if (newline < 0) break;
 				const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
 				try {
-					const message = JSON.parse(line) as { type?: string; id?: string; ok?: boolean; data?: unknown; error?: string; sessionId?: string; event?: unknown };
-					if (message.type === "event") { broadcast("aether:conversation-event", { instanceId: message.sessionId, event: message.event }); continue; }
+					const message = JSON.parse(line) as { type?: string; id?: string; ok?: boolean; data?: unknown; error?: string; sessionId?: string; seq?: number; event?: unknown };
+					if (message.type === "event") {
+						if (typeof message.seq === "number" && message.sessionId) conversationLastSeq.set(message.sessionId, message.seq);
+						broadcast("aether:conversation-event", { instanceId: message.sessionId, event: message.event });
+						continue;
+					}
 					if (message.id !== id) continue;
 					clearTimeout(timer); socket.end();
 					if (!message.ok) reject(new Error(message.error ?? "daemon request failed")); else resolvePromise(message.data);
@@ -1089,7 +1097,11 @@ function subscribeConversation(sessionId: string): Promise<boolean> {
 		settleAck = finish;
 	});
 	subscriptionAcks.set(sessionId, ackPromise);
-	socket.on("connect", () => socket.write(`${JSON.stringify({ type: "subscribe", id: subscribeId, sessionId })}\n`));
+	socket.on("connect", () => {
+		// "*" is a multiplexed stream: its frames carry per-session seqs, so it has no cursor of its own.
+		const sinceSeq = sessionId === "*" ? undefined : conversationLastSeq.get(sessionId);
+		socket.write(`${JSON.stringify({ type: "subscribe", id: subscribeId, sessionId, ...(sinceSeq !== undefined ? { sinceSeq } : {}) })}\n`);
+	});
 	socket.on("data", (chunk: string) => {
 		buffer += chunk;
 		for (;;) {
@@ -1097,13 +1109,14 @@ function subscribeConversation(sessionId: string): Promise<boolean> {
 			if (newline < 0) break;
 			const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
 			try {
-				const message = JSON.parse(line) as { type?: string; id?: string; ok?: boolean; sessionId?: string; event?: unknown };
+				const message = JSON.parse(line) as { type?: string; id?: string; ok?: boolean; sessionId?: string; seq?: number; event?: unknown };
 				if (message.type === "response" && message.id === subscribeId) {
 					settleAck(message.ok !== false);
 					continue;
 				}
 				if (message.type === "event") {
 					traceDaemonEvent("frame", message.sessionId, (message.event as { type?: string } | undefined)?.type);
+					if (typeof message.seq === "number" && message.sessionId) conversationLastSeq.set(message.sessionId, message.seq);
 					if (isRealSessionId(message.sessionId)) lastActiveSessionId = message.sessionId;
 					const conversationEvent = message.event && typeof message.event === "object"
 						? message.event as Record<string, unknown>
@@ -1164,6 +1177,8 @@ function subscribeConversation(sessionId: string): Promise<boolean> {
 		settleAck(false);
 		if (conversationSockets.get(sessionId) !== socket) return;
 		conversationSockets.delete(sessionId);
+		// The renderer keeps polling at the slow cadence while it believes the stream is live.
+		broadcast("aether:conversation-event", { instanceId: sessionId, event: { type: "stream_closed" } });
 		if (daemonStatus !== "connected" || retries >= 20) return;
 		retries += 1;
 		const timer = setTimeout(() => {
@@ -1254,7 +1269,14 @@ async function startDaemon(allowHotRollback = true): Promise<void> {
 		if (daemon === child) daemon = undefined;
 		for (const socket of conversationSockets.values()) socket.destroy();
 		conversationSockets.clear();
+		// While an attempt is still starting, the start path owns the retry: it is already about to
+		// retry or roll back. Notifying here as well would double every backoff step.
 		if (startupPhase) return;
+		// A retry that intentionally terminated its own previous child must not look like a crash.
+		if (retiringChildren.has(child)) {
+			if (daemon === child) daemon = undefined;
+			return;
+		}
 		setDaemonStatus(daemonSupervisor?.isDesiredRunning() ? "reconnecting" : "disconnected");
 		daemonSupervisor?.notifyUnexpectedExit();
 	});
@@ -1293,10 +1315,29 @@ async function startDaemon(allowHotRollback = true): Promise<void> {
 			await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
 		}
 	}
-	startupPhase = false;
 	if (child.exitCode === null) {
-		try { child.kill("SIGTERM"); } catch { /* ignore */ }
+		// The next attempt must not inherit a still-listening socket: bind fails while the old
+		// process holds it, so the supervisor would retry forever against a process nobody stopped.
+		// Escalate and wait, but never block the caller longer than the startup budget allows.
+			retiringChildren.add(child);
+		const exited = new Promise<void>((resolvePromise) => {
+			if (child.exitCode !== null) return resolvePromise();
+			child.once("exit", () => resolvePromise());
+		});
+		try { child.kill("SIGTERM"); } catch { /* already gone */ }
+		const terminated = await Promise.race([
+			exited.then(() => true),
+			new Promise<boolean>((resolvePromise) => setTimeout(() => resolvePromise(false), 3_000)),
+		]);
+		if (!terminated) {
+			console.error("[node-daemon] did not exit after SIGTERM; sending SIGKILL before retrying");
+			try { child.kill("SIGKILL"); } catch { /* already gone */ }
+			await Promise.race([exited, new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 2_000))]);
+		}
 	}
+	// Mark the startup finished only after the child is gone, so its exit handler does not also
+	// schedule a restart and double every retry.
+	startupPhase = false;
 	if (daemon === child) daemon = undefined;
 
 	if (allowHotRollback && kernel.source === "hot-update") {
@@ -1831,6 +1872,33 @@ function bindPetCompanionProcessIpc(): void {
 	});
 }
 
+/**
+ * Soft Ambient surface ("fog"): the renderer paints translucent frosted
+ * panels and asks the shell (via the set_native_theme flavor field) for the
+ * matching native material — under-window vibrancy on macOS, acrylic on
+ * Windows. Any other flavor renders the classic opaque shell.
+ */
+let nativeSurfaceFlavor = "light-default";
+
+function applyNativeSurface(win: BrowserWindow): void {
+	// The pet window is a frameless, transparent, always-on-top sprite floating
+	// over the desktop. Native materials (vibrancy) and an opaque background
+	// color would paint a solid box over the wallpaper — the companion process
+	// only ever hosts that one window, so it opts out of the native surface
+	// entirely and keeps its glass look in renderer CSS.
+	if (IS_PET_COMPANION_PROCESS) return;
+	if (process.platform === "darwin") {
+		win.setVibrancy(nativeSurfaceFlavor === "fog" ? "under-window" : null);
+	} else if (process.platform === "win32") {
+		try {
+			win.setBackgroundMaterial(nativeSurfaceFlavor === "fog" ? "acrylic" : "auto");
+		} catch { // Older Windows builds without acrylic support keep the opaque shell.
+		}
+	}
+	const isDark = nativeTheme.shouldUseDarkColors;
+	win.setBackgroundColor(nativeSurfaceFlavor === "fog" ? (isDark ? "#14000000" : "#01ffffff") : isDark ? "#0d0f12" : "#ffffff");
+}
+
 function createWindow(): void {
 	const isMac = process.platform === "darwin";
 	const mainWindow = new BrowserWindow({
@@ -1839,9 +1907,16 @@ function createWindow(): void {
 		minWidth: 900,
 		minHeight: 640,
 		backgroundColor: nativeTheme.shouldUseDarkColors ? "#0d0f12" : "#ffffff",
-		...(isMac ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 14, y: 12 } } : {}),
+		...(isMac
+			? {
+				titleBarStyle: "hiddenInset" as const,
+				trafficLightPosition: { x: 14, y: 12 },
+				...(nativeSurfaceFlavor === "fog" ? { vibrancy: "under-window" as const, transparent: false } : {}),
+			}
+			: {}),
 		webPreferences: { preload: join(__dirname, "preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
 	});
+	applyNativeSurface(mainWindow);
 	mainWindowRef = mainWindow;
 	const syncMainFocus = (focused: boolean) => {
 		mainWindowFocused = focused;
@@ -1976,6 +2051,7 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 		case "list_superagent_tickets": return appOp("list_superagent_tickets");
 		case "list_superagent_evaluations": return appOp("list_superagent_evaluations");
 		case "superagent_review_evaluation": return appOp("superagent_review_evaluation");
+		case "superagent_promote_evaluation": return appOp("superagent_promote_evaluation");
 		case "superagent_manage_input": return appOp("superagent_manage_input");
 		case "superagent_follow_up": return appOp("superagent_follow_up");
 		case "swarm_status": return appOp("swarm_status");
@@ -2593,6 +2669,12 @@ ipcMain.handle("aether:invoke", async (event, channel: string, args?: unknown) =
 		case "set_native_theme": {
 			const mode = input.theme === "dark" || input.theme === "light" ? input.theme : "system";
 			nativeTheme.themeSource = mode;
+			if (typeof input.flavor === "string" && /^[a-z0-9-]{1,40}$/i.test(input.flavor)) {
+				nativeSurfaceFlavor = input.flavor;
+				for (const win of BrowserWindow.getAllWindows()) {
+					if (!win.isDestroyed()) applyNativeSurface(win);
+				}
+			}
 			const resolved = nativeTheme.shouldUseDarkColors ? "dark" : "light";
 			broadcast("aether:theme-sync", resolved);
 			sendToPetCompanion({ type: "theme_sync", mode: resolved });

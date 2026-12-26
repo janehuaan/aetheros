@@ -32,7 +32,7 @@ test("Context Builder selects authorized live evidence and audits World Model re
 		world.recordWorldObservation({ source: "private-memory-source", sourceRef: "private-memory", sourceNamespace: "system_resource", sourceKey: "system_memory", entityType: "system_memory", authorizationScope: "private:memory", attributes: { freePercent: 99 } });
 		memory.writeMemoryEntry({ cwd, type: "note", key: "review", value: "Authorized review memory." });
 		const mandateId = await security.beginExecutionMandate({ source: "context-scope-test", cwd, objective: "review workspace", codingMode: false });
-		const rendered = context.buildRuntimeContext(cwd, "review", mandateId);
+		const rendered = await context.buildRuntimeContextAsync(cwd, "review", mandateId);
 		assert.match(rendered, /allowed-branch/);
 		assert.match(rendered, /"freePercent": 25/);
 		assert.match(rendered, /Authorized review memory/);
@@ -44,15 +44,15 @@ test("Context Builder selects authorized live evidence and audits World Model re
 		const restrictedMandate = await security.beginExecutionMandate({ source: "system-context-revocation", cwd, objective: "review", codingMode: false });
 		const systemGrant = security.listCapabilitySecurityRecords().grants.find((grant) => grant.mandateId === restrictedMandate && grant.capability === "system.memory.read");
 		security.revokeCapabilityGrant(systemGrant.id);
-		const withoutSystemMemory = context.buildRuntimeContext(cwd, "review", restrictedMandate);
+		const withoutSystemMemory = await context.buildRuntimeContextAsync(cwd, "review", restrictedMandate);
 		assert.doesNotMatch(withoutSystemMemory, /host memory state/);
 		assert.match(withoutSystemMemory, /allowed-branch/);
 		assert.match(withoutSystemMemory, /Authorized review memory/);
 		const foreignMandate = await security.beginExecutionMandate({ source: "foreign-context-test", cwd: other, objective: "review other workspace", codingMode: false });
-		assert.equal(context.buildRuntimeContext(cwd, "review", foreignMandate), "");
+		assert.equal(await context.buildRuntimeContextAsync(cwd, "review", foreignMandate), "");
 		const grant = security.listCapabilitySecurityRecords().grants.find((grant) => grant.mandateId === mandateId && grant.capability === "workspace.read");
 		security.revokeCapabilityGrant(grant.id);
-		const revoked = context.buildRuntimeContext(cwd, "review", mandateId);
+		const revoked = await context.buildRuntimeContextAsync(cwd, "review", mandateId);
 		assert.doesNotMatch(revoked, /allowed-branch/);
 		assert.match(revoked, /host memory state/, "the system memory capability is independent of workspace file access");
 		assert.match(revoked, /Authorized review memory/, "independent Memory grants retain their scope");

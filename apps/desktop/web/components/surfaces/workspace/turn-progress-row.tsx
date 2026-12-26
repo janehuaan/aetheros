@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { turnVerb, type TurnProgress } from "../../../lib/turn-progress";
+import { useEffect, useRef, useState } from "react";
+import { awaitingFirstTokenLabel, awaitingFirstTokenMs, progressStartedAt, turnVerb, type TurnProgress } from "../../../lib/turn-progress";
 
 export interface TurnProgressRowProps {
 	progress?: TurnProgress;
@@ -24,6 +24,14 @@ function formatTokens(count?: number): string {
 
 export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRowProps) {
 	const [now, setNow] = useState(() => Date.now());
+	// `isWorking` can outlive a cleared turn (settlement race, dispatching before turn_start).
+	// Without a latched start the row would read `startedAt = now` every render and show 0s forever.
+	const workingSinceRef = useRef<number | undefined>(undefined);
+
+	useEffect(() => {
+		if (!isWorking) { workingSinceRef.current = undefined; return; }
+	 if (workingSinceRef.current === undefined) workingSinceRef.current = Date.now();
+	}, [isWorking]);
 
 	useEffect(() => {
 		if (!progress && !isWorking) return;
@@ -32,7 +40,7 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 		return () => window.clearInterval(timer);
 	}, [progress, isWorking]);
 
-	const startedAt = progress?.startedAt || now;
+	const startedAt = progressStartedAt(progress, workingSinceRef.current, now);
 	const seconds = Math.max(0, Math.floor((now - startedAt) / 1_000));
 
 	// Shared with the island so both surfaces name the activity identically.
@@ -56,6 +64,8 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 		: Math.max(0, Math.floor((now - progress.toolStartedAt) / 1_000));
 	const showToolLabel = Boolean(progress?.stage === "tool" && progress.toolName && activeToolSeconds !== undefined);
 	const showStageLabel = Boolean(progress?.label && !showToolLabel && progress.stage !== "reviewing");
+	// Bound to `now` so the counter ticks with the same 1s timer as the elapsed clock.
+	const awaitingLabel = awaitingFirstTokenLabel(awaitingFirstTokenMs(progress, now));
 
 	return (
 		<div className="agent-runtime-hud" role="status" aria-live="polite">
@@ -72,6 +82,15 @@ export function TurnProgressRow({ progress, isWorking, tokens }: TurnProgressRow
 						<>
 							<span className="agent-runtime-bullet">•</span>
 							<span className="agent-runtime-stage-label">{progress?.label}</span>
+						</>
+					)}
+
+					{awaitingLabel && (
+						<>
+							<span className="agent-runtime-bullet">•</span>
+							<span className="agent-runtime-waiting" title="从请求发出到模型首个输出字节的等待时间">
+								{awaitingLabel}
+							</span>
 						</>
 					)}
 

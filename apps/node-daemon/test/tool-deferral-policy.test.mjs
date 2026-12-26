@@ -55,3 +55,16 @@ test("MCP tools keep the count threshold and are not swept up by the policy", as
 	assert.equal(plan.deferredToolNames.length, 10);
 	assert.equal(plan.enableToolSearch, true);
 });
+
+test("aggressive mode defers everything except the core turn tools", async () => {
+	const { resolveToolSearchPlan } = await import("../dist/agent/pi.js");
+	const names = ["bash", "read", "ask_user", "tool_search", "web_search", "calendar", "task_status", "memory_recall", "session_read", "browser", "macos_quit_app", "mcp_0_github"];
+	const plan = resolveToolSearchPlan(names.map((name) => ({ name, description: "", parameters: {} })), 8, { deferOptional: true, aggressive: true });
+	for (const name of ["web_search", "calendar", "task_status", "memory_recall", "session_read", "browser", "macos_quit_app", "mcp_0_github"]) {
+		assert.ok(plan.deferredToolNames.includes(name), `${name} is deferred in aggressive mode`);
+	}
+	for (const name of ["bash", "read", "ask_user"]) {
+		assert.ok(plan.activeToolNames.includes(name), `${name} stays active`);
+	}
+	assert.ok(plan.activeToolNames.includes("tool_search"), "deferred tools are only usable through tool_search");
+});

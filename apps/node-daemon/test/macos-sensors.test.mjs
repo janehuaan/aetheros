@@ -48,9 +48,12 @@ test("readRecentDownloads ignores hidden/partial files and getWorldLiveSnapshot 
 	const isolated = await mkdtemp(join(tmpdir(), "aether-macos-sensors-test-"));
 	const downloadsDir = join(isolated, "Downloads");
 	const dataDir = join(isolated, "data");
+	const homeDir = join(isolated, "home");
+	const previousHome = process.env.HOME;
 	process.env.AETHER_DIR = dataDir;
+	process.env.HOME = homeDir;
 	try {
-		await Promise.all([mkdir(downloadsDir, { recursive: true }), mkdir(dataDir, { recursive: true })]);
+		await Promise.all([mkdir(downloadsDir, { recursive: true }), mkdir(dataDir, { recursive: true }), mkdir(homeDir, { recursive: true })]);
 		await writeFile(join(downloadsDir, ".DS_Store"), "hidden");
 		await writeFile(join(downloadsDir, "partial.crdownload"), "partial");
 		await writeFile(join(downloadsDir, "report.pdf"), "hello world");
@@ -74,6 +77,7 @@ test("readRecentDownloads ignores hidden/partial files and getWorldLiveSnapshot 
 		assert.ok(Array.isArray(snap.recentObservations) && snap.recentObservations.length >= 1);
 	} finally {
 		delete process.env.AETHER_DIR;
+		if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
 		await rm(isolated, { recursive: true, force: true });
 	}
 });

@@ -201,6 +201,11 @@ describe("Pi SDK 1.6.1 runtime integrations", () => {
 			compactionCosts: true,
 			reasoningDrops: true,
 		});
+		expect(defaultSm.getRetrySettings()).toMatchObject({
+			enabled: true,
+			maxRetries: 1,
+			baseDelayMs: 500,
+		});
 
 		const customSm = buildPiSettingsManager({
 			cacheWarming: "streaming",

@@ -128,6 +128,49 @@ export async function readMcpConfiguration(): Promise<{ servers: ConfiguredMcpSe
 	catch { return { servers: [], diagnostics: ["Unable to read agent/mcp_servers.json"] }; }
 }
 
+/** Pi's own CLI keeps MCP servers in `agent/mcp.json`; AetherOS reads `agent/mcp_servers.json`. */
+export const piMcpConfigPath = join(dataDir, "agent", "mcp.json");
+
+/**
+ * Adopt servers registered by Pi's CLI into `mcp_servers.json` once at startup.
+ *
+ * Both files live in the same agent directory, but Pi's command writes `mcp.json` while the desktop
+ * reads `mcp_servers.json`, so a server registered through Pi silently never reaches AetherOS.
+ * Existing entries win by name; the source file is left untouched and the merge is idempotent.
+ */
+export async function importPiMcpConfiguration(): Promise<{ imported: string[]; diagnostics: string[] }> {
+	let piText: string;
+	try { piText = await readFile(piMcpConfigPath, "utf8"); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { imported: [], diagnostics: [] };
+		return { imported: [], diagnostics: [`Unable to read agent/mcp.json: ${error instanceof Error ? error.message : String(error)}`] };
+	}
+	const pi = parseMcpConfiguration(piText);
+	if (pi.servers.length === 0) return { imported: [], diagnostics: pi.diagnostics };
+	let currentText: string;
+	try { currentText = (await readMcpConfigurationText()).content; }
+	catch { currentText = "[]\n"; }
+	const known = new Set(parseMcpConfiguration(currentText).servers.map((server) => server.config.name));
+	const adopted = pi.servers.filter((server) => !known.has(server.config.name)).map((server) => server.config);
+	if (adopted.length === 0) return { imported: [], diagnostics: pi.diagnostics };
+	let raw: unknown;
+	try { raw = JSON.parse(currentText); }
+	catch { raw = []; }
+	if (Array.isArray(raw)) raw.push(...adopted);
+	else {
+		const container = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+		const servers = container.mcpServers && typeof container.mcpServers === "object" && !Array.isArray(container.mcpServers)
+			? container.mcpServers as Record<string, unknown>
+			: {};
+		for (const config of adopted) servers[config.name] = config;
+		container.mcpServers = servers;
+		raw = container;
+	}
+	// Same atomic write the settings UI uses, so validation and 0600 permissions still hold.
+	await saveMcpConfigurationText(`${JSON.stringify(raw, null, 2)}\n`);
+	return { imported: adopted.map((config) => config.name), diagnostics: pi.diagnostics };
+}
+
 export async function saveMcpConfigurationText(content: string): Promise<void> {
 	assertNodeWritesEnabled();
 	const parsed = parseMcpConfiguration(content);

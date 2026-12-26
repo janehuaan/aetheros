@@ -1,20 +1,20 @@
-# OpenPI Personal Agent OS 架构设计与生产级规范 (v1.1)
+# AetherOS Personal Agent OS 架构设计与生产级规范 (v1.1)
 
-> **核心愿景**：将 OpenPI 从被动等待指令的 Coding Agent，进化为懂用户、长记忆、主动办事、具备确定性安全防线与物理资源约束的 **Personal Agent 操作系统**（对标并超越 Muse / Cue / Today 交互范式）。
+> **核心愿景**：将 AetherOS 从被动等待指令的 Coding Agent，进化为懂用户、长记忆、主动办事、具备确定性安全防线与物理资源约束的 **Personal Agent 操作系统**（对标并超越 Muse / Cue / Today 交互范式）。
 
 ---
 
 ## 0. 核心定位与根本原则
 
 ### 0.1 核心定位
-OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重构成通用聊天玩具。
-* **底座定位**：OpenPI 拥有业界极其强大的代码执行底座（Execution Core）：原生受控终端、文件局部精准修改、工作流编排、多 Agent 协作、代码 AST 检索与双盲质检。这是 OpenPI 的立足之本（**HOW**）。
+AetherOS 不应该做成一个“功能更多的 Chat 界面”，也不应该重构成通用聊天玩具。
+* **底座定位**：AetherOS 拥有业界极其强大的代码执行底座（Execution Core）：原生受控终端、文件局部精准修改、工作流编排、多 Agent 协作、代码 AST 检索与双盲质检。这是 AetherOS 的立足之本（**HOW**）。
 * **进阶定位**：引入个人智能层（Personal Intelligence Layer），赋予 Agent 长期理解、身份认知、目标规划、主动意图与严谨自律能力（**WHY / WHAT / WHEN**）。
 
 ### 0.2 第一设计原则（架构铁律）
 > **严格冻结 Execution Core，HOW 与 WHY/WHAT/WHEN 彻底解耦。**
 
-* **Execution Core（openpi-engine 与 openpi-tools）零污染**：执行核心只负责专注高效地完成具体工程指令，不需要知道用户的终身画像与宏大目标。
+* **Execution Core（aether-engine 与 aether-tools）零污染**：执行核心只负责专注高效地完成具体工程指令，不需要知道用户的终身画像与宏大目标。
 * **穿透统一执行网关（Execution Gateway）**：个人智能层与执行核心之间必须通过受控网关进行通信，网关强制执行权限检查、预算预扣、超时注入与熔断监控。
 
 ---
@@ -46,7 +46,7 @@ OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重�
 └──────────────────────────────────────┼─────────────────────────────────┘
                                        │
 ┌──────────────────────────────────────▼─────────────────────────────────┐
-│              Layer 2: 工业级确定性安全防线 (openpi-safety)               │
+│              Layer 2: 工业级确定性安全防线 (aether-safety)               │
 │                                                                        │
 │   [熔断器状态机]     [分层资源预算器]    [离散决策矩阵]    [归因回滚层]   │
 │   Healthy/Open...   30% vs 70% 配额    0~3 标度/8种动作   学错随时撤销 │
@@ -80,7 +80,7 @@ OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重�
 | **Temporary** | 当日上下文、待办暂存 | 1 天 | 24 小时后自然过期 |
 
 * **1500 Tokens 硬顶动态上下文切片器 (`context_builder`)**：
-  在主回复生成前，动态检索并打分候选记忆，按预算上限 1500 tokens 格式化切片注入 `[OpenPI Personal Memory Context]`，彻底防止 Prompt 无节制膨胀与成本失控。
+  在主回复生成前，动态检索并打分候选记忆，按预算上限 1500 tokens 格式化切片注入 `[AetherOS Personal Memory Context]`，彻底防止 Prompt 无节制膨胀与成本失控。
 
 ### 2.2 长程目标状态机 (`goal`)
 * 状态拓扑：`Draft` $\to$ `Active` $\rightleftharpoons$ `Blocked` / `Waiting` $\to$ `Completed` / `Cancelled` $\to$ `Archived`。
@@ -94,7 +94,7 @@ OpenPI 不应该做成一个“功能更多的 Chat 界面”，也不应该重�
 
 ---
 
-## 3. v1.1 工业级生产防线 (openpi-safety)
+## 3. v1.1 工业级生产防线 (aether-safety)
 
 ### 3.1 故障模型与熔断器 (`circuit_breaker`)
 建立严密的状态转移机制，杜绝 Agent 因连续异常失控消耗系统资源：

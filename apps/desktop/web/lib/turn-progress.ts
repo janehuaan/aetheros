@@ -1,3 +1,5 @@
+import { SPINNER_VERBS, spinnerLabel, type SpinnerVerbState } from "./spinner-verbs";
+
 export type TurnProgressStage = "submitted" | "starting" | "thinking" | "responding" | "tool" | "reviewing" | "settled" | "error";
 
 export interface TurnProgress {
@@ -75,8 +77,25 @@ export function toolLabel(toolName: string): string {
 	return TOOL_LABELS[normalized] ?? `使用 ${toolName}`;
 }
 
+/** Tools whose work is exploring rather than mutating: they draw from the search pool. */
+const SEARCH_TOOL_NAMES = new Set([
+	"read", "grep", "find", "glob", "ls", "search", "web_search", "web_fetch",
+	"session_list", "session_search", "session_read", "memory_search", "memory_overview", "tool_search",
+]);
+
+function verbPoolForTool(toolName: string | undefined): SpinnerVerbState {
+	if (!toolName) return "tool";
+	return SEARCH_TOOL_NAMES.has(toolName.toLowerCase().replace(/[-\s]/g, "_")) ? "search" : "tool";
+}
+
+/** Keep the current decorative label while the stage is unchanged; only rotate on entry. */
+function labelFor(current: TurnProgress, stage: TurnProgressStage, state: SpinnerVerbState): string {
+	if (current.stage === stage && current.label) return current.label;
+	return spinnerLabel(state);
+}
+
 export function initialTurnProgress(instanceId: string, now = Date.now()): TurnProgress {
-	return { instanceId, stage: "submitted", label: "已提交，正在连接代理…", startedAt: now, toolCount: 0 };
+	return { instanceId, stage: "submitted", label: spinnerLabel("connecting"), startedAt: now, toolCount: 0 };
 }
 
 export function submittedTurnProgress(instanceId: string, now = Date.now()): TurnProgress {
@@ -101,8 +120,14 @@ export function shouldDismissInterruptedStreamError(
 
 /** Pi turn_end closes one model/tool round. Only the daemon settlement closes the request. */
 export function isTerminalTurnEvent(type: string | undefined, status: unknown): boolean {
-	return type === "agent_settled" || (type === "turn_end" &&
-		["succeeded", "failed", "cancelled", "interrupted"].includes(String(status)));
+	// Pi's AgentSession emits its own `{ type: "agent_settled", aborted }` the moment the run
+	// loop finishes — without a `status` field, before the runtime's authoritative
+	// `{ status }` settlement, and before the final checkpoint message reaches the journal.
+	// Treating that statusless one as terminal settled the UI turn early: the completion
+	// notification fired as a false "执行失败", and the authoritative conversation fetch
+	// raced the journal write, leaving an empty assistant bubble on the finished turn.
+	return (type === "agent_settled" || type === "turn_end") &&
+		["succeeded", "failed", "cancelled", "interrupted"].includes(String(status));
 }
 
 /** Explicit terminal signals can share a settlement key. */
@@ -141,6 +166,7 @@ function isProgressEvent(event: TurnProgressEvent): boolean {
 	switch (event.type) {
 		case "turn_guard":
 		case "watchdog_intervention":
+		case "compaction_started":
 		case "agent_start":
 		case "turn_start":
 		case "message_start":
@@ -200,7 +226,10 @@ function reduceTurnProgressInner(
 			guardMessage: message ?? current.guardMessage,
 		};
 	}
-	if (type === "agent_start") return { ...current, stage: "starting", label: "代理已启动，准备处理中…" };
+	if (type === "compaction_started") {
+		return { ...current, stage: "starting", label: labelFor(current, "starting", "compacting") };
+	}
+	if (type === "agent_start") return { ...current, stage: "starting", label: labelFor(current, "starting", "connecting") };
 	if (type === "turn_start") {
 		const explicitStep = typeof event.step === "number" ? event.step : undefined;
 		const inFollowUpRound =
@@ -213,7 +242,7 @@ function reduceTurnProgressInner(
 		return {
 			...current,
 			stage: "thinking",
-			label: isInitial ? "正在思考…" : `第 ${step} 步思考与规划中…`,
+			label: isInitial ? spinnerLabel("thinking") : `Step ${step} · ${spinnerLabel("thinking")}`,
 			step,
 			maxSteps: typeof event.maxSteps === "number" ? event.maxSteps : current.maxSteps,
 			model,
@@ -225,16 +254,20 @@ function reduceTurnProgressInner(
 		return {
 			...current,
 			stage: "thinking",
-			label: hasExecutedTools ? "已完成工具调用，正在分析结果并规划下一步…" : (current.label === "代理已启动，准备处理中…" ? "正在思考…" : (current.label || "正在思考…")),
+			label: hasExecutedTools
+				? labelFor(current, "thinking", "thinking")
+				: (current.stage === "thinking" && current.label ? current.label : spinnerLabel("thinking")),
 		};
 	}
 	if (type === "tool_execution_start" || type === "tool_execution_update") {
 		const name = typeof event.toolName === "string" ? event.toolName : undefined;
 		const isSubagent = name === "subagent";
+		const pool: SpinnerVerbState = type === "tool_execution_update" ? "waiting" : verbPoolForTool(name);
+		const decorative = isSubagent ? `🤖 ${labelFor(current, "tool", "tool")}` : name ? `${labelFor(current, "tool", pool)} · ${name}` : spinnerLabel("tool");
 		return {
 			...current,
 			stage: "tool",
-			label: isSubagent ? "🤖 正在执行独立子任务…" : name ? toolLabel(name) : "正在执行工具…",
+			label: decorative,
 			toolName: name,
 			toolStartedAt: type === "tool_execution_start" ? now : current.toolStartedAt ?? now,
 			lastToolName: name ?? current.lastToolName,
@@ -242,11 +275,10 @@ function reduceTurnProgressInner(
 	}
 	if (type === "tool_execution_end") {
 		const count = (current.toolCount ?? 0) + 1;
-		const lastLabel = current.toolName ? toolLabel(current.toolName) : current.lastToolName ? toolLabel(current.lastToolName) : undefined;
 		return {
 			...current,
 			stage: "thinking",
-			label: lastLabel ? `已完成${lastLabel}，分析结果中…` : "继续处理中…",
+			label: spinnerLabel("thinking"),
 			toolName: undefined,
 			toolStartedAt: undefined,
 			toolCount: count,
@@ -260,8 +292,7 @@ function reduceTurnProgressInner(
 			messageType === "reasoning_delta" ||
 			messageType === "reasoning_start"
 		) {
-			const hasExecutedTools = (current.toolCount ?? 0) > 0;
-			const label = hasExecutedTools ? "结合执行结果深入思考中…" : "正在思考…";
+			const label = labelFor(current, "thinking", "thinking");
 			if (current.stage === "thinking" && current.label === label) return current;
 			return {
 				...current,
@@ -270,12 +301,12 @@ function reduceTurnProgressInner(
 			};
 		}
 		if (messageType === "text_delta") {
-			if (current.stage === "responding" && current.label === "正在组织回复…") return current;
-			return { ...current, stage: "responding", label: "正在组织回复…" };
+			if (current.stage === "responding") return current;
+			return { ...current, stage: "responding", label: spinnerLabel("responding") };
 		}
 		if (messageType === "toolcall_delta") {
-			if (current.stage === "tool" && current.label === "正在准备下一步操作…") return current;
-			return { ...current, stage: "tool", label: "正在准备下一步操作…" };
+			if (current.stage === "tool") return current;
+			return { ...current, stage: "tool", label: spinnerLabel("tool") };
 		}
 	}
 	if (type === "review_start") {
@@ -286,8 +317,8 @@ function reduceTurnProgressInner(
 			...current,
 			stage: "reviewing",
 			label: isAsync
-				? `🧐 ${reviewer} 正在后台质检… (不阻塞交互)`
-				: `🧐 ${reviewer} 正在对方案与修改进行双盲质检${attempt}…`,
+				? `🧐 ${reviewer} · ${spinnerLabel("review")} (background)`
+				: `🧐 ${reviewer} · ${spinnerLabel("review")}${attempt}`,
 		};
 	}
 	if (type === "review_result") {
@@ -299,8 +330,8 @@ function reduceTurnProgressInner(
 				...current,
 				stage: "reviewing",
 				label: isAsync
-					? `⚠️ ${reviewer} 质检提示已记录至对话`
-					: `⚠️ ${reviewer} 质检驳回，主模型正在重新修正缺陷…`,
+					? `⚠️ ${reviewer} · notes recorded · ${spinnerLabel("retry")}`
+					: `⚠️ ${reviewer} rejected · ${spinnerLabel("retry")}`,
 			};
 		}
 		if (status === "approved") {
@@ -308,8 +339,8 @@ function reduceTurnProgressInner(
 				...current,
 				stage: "responding",
 				label: isAsync
-					? `✅ ${reviewer} 质检通过`
-					: `✅ ${reviewer} 质检通过，正在完成本轮交付…`,
+					? `✅ ${reviewer} approved`
+					: `✅ ${reviewer} approved · ${spinnerLabel("finishing")}`,
 			};
 		}
 	}
@@ -317,7 +348,7 @@ function reduceTurnProgressInner(
 		return {
 			...current,
 			stage: "responding",
-			label: "正在整理结果并收尾…",
+			label: spinnerLabel("finishing"),
 			toolName: undefined,
 			toolStartedAt: undefined,
 		};
@@ -326,17 +357,17 @@ function reduceTurnProgressInner(
 		return {
 			...current,
 			stage: "responding",
-			label: "回复已完成，正在同步状态…",
+			label: spinnerLabel("celebrating"),
 			toolName: undefined,
 			toolStartedAt: undefined,
 		};
 	}
 	if (isTerminalTurnEvent(type, event.status)) return undefined;
 	if (type === "stream_error" || type === "pi_error") {
-		return { ...current, stage: "error", label: "执行遇到问题，正在收尾…" };
+		return { ...current, stage: "error", label: `⚠️ ${spinnerLabel("retry")}` };
 	}
 	if (type === "stream_closed") {
-		return { ...current, stage: "error", label: "连接中断，正在恢复执行状态…" };
+		return { ...current, stage: "error", label: `⚠️ reconnecting · ${spinnerLabel("waiting")}` };
 	}
 	if (type === "abort" || type === "send_error") return undefined;
 	return { ...current, startedAt: current.startedAt || now };
@@ -355,22 +386,62 @@ export function turnProgressFromEvent(
  * and the island render this, so the two surfaces always name the same activity
  * the same way — the Chinese `label` above is diagnostic copy, not display copy.
  */
+/** Start time for the HUD row: the turn's own start, or when the working period began.
+ *  Falling back to `now` (the old behavior) made the elapsed clock read 0s forever
+ *  whenever `isWorking` outlived a cleared turn. */
+export function progressStartedAt(progress: TurnProgress | undefined, workingSince: number | undefined, now: number): number {
+	return progress?.startedAt ?? workingSince ?? now;
+}
+
+/** Seconds a decorative verb stays on screen before the next one from its pool. */
+export const TURN_VERB_INTERVAL_SECONDS = 3;
+
+/** Which 187-word pool names the current activity. */
+export function turnVerbState(progress: TurnProgress | undefined): SpinnerVerbState {
+	if (!progress) return "thinking";
+	if (progress.stage === "reviewing") return "review";
+	if (progress.stage === "tool") return verbPoolForTool(progress.toolName);
+	if (progress.stage === "responding") return "responding";
+	if (progress.stage === "error") return "retry";
+	if (progress.stage === "submitted" || progress.stage === "starting") return "connecting";
+	return "thinking";
+}
+
+/**
+ * The rotating decorative verb for the HUD. Deterministic in (seconds, turn), so the word
+ * advances with the visible clock instead of flickering per render; the offset makes a new
+ * turn start on a different word.
+ */
 export function turnVerb(progress: TurnProgress | undefined, seconds: number): string {
-	if (!progress) return "Reasoning";
-	if (progress.stage === "reviewing") return "Reviewing";
-	if (progress.stage === "tool") {
-		const tool = (progress.toolName || "").toLowerCase();
-		if (tool.includes("bash") || tool.includes("terminal") || tool.includes("exec")) return "Executing";
-		if (tool.includes("read") || tool.includes("find") || tool.includes("grep") || tool.includes("search"))
-			return "Investigating";
-		if (tool.includes("edit") || tool.includes("write") || tool.includes("patch")) return "Refactoring";
-		if (tool.includes("subagent")) return "Orchestrating";
-		if (tool.includes("mcp")) return "Interfacing";
-		return "Operating";
-	}
-	if (progress.stage === "responding") return "Formulating";
-	if (seconds >= 12) return "Illuminating";
-	if (seconds >= 6) return "Synthesizing";
-	if (seconds >= 3) return "Analyzing";
-	return "Reasoning";
+	const pool = SPINNER_VERBS[turnVerbState(progress)];
+	const step = Math.floor(Math.max(0, seconds) / TURN_VERB_INTERVAL_SECONDS);
+	const offset = Math.abs(Math.trunc(progress?.startedAt ?? 0)) % pool.length;
+	return pool[(step + offset) % pool.length] ?? "Reasoning";
+}
+
+/**
+ * How long the current model call has been waiting with no output.
+ *
+ * A turn spends real time with nothing to draw: the request is in flight and the provider has not
+ * streamed a first token yet. The row shows a spinner, so without an explicit clock that wait reads
+ * as "nothing happened". Measured from the last turn boundary rather than the submit, because a
+ * long turn would otherwise report an ever-growing number that says nothing about this call.
+ */
+export function awaitingFirstTokenMs(progress: TurnProgress | undefined, now = Date.now()): number | undefined {
+	if (!progress) return undefined;
+	// Once output is streaming, or a tool is running, there is no silence to explain.
+	if (progress.stage !== "submitted" && progress.stage !== "starting" && progress.stage !== "thinking") return undefined;
+	const since = progress.lastEventAt ?? progress.startedAt;
+	return Math.max(0, now - since);
+}
+
+/**
+ * Name the wait honestly, and say which side owns it once the wait stops looking like normal latency.
+ * The threshold is a display choice: below it a spinner is enough, above it the user deserves a number.
+ */
+export function awaitingFirstTokenLabel(waitedMs: number | undefined, showAfterMs = 2_000): string {
+	if (waitedMs === undefined || waitedMs < showAfterMs) return "";
+	const seconds = Math.floor(waitedMs / 1_000);
+	if (waitedMs >= 15_000) return `已等待 ${seconds}s，模型仍未开始输出（请求已发出，可能是模型服务排队）`;
+	return `已等待 ${seconds}s，等待模型响应`;
 }

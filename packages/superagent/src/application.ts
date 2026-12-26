@@ -49,13 +49,41 @@ function listSuperagentTickets(state?: string): { tickets: Record<string, unknow
 }
 
 function listSuperagentEvaluations(): { evaluations: Record<string, unknown>[] } {
-	return { evaluations: repository.listEvaluations() };
+	return {
+		evaluations: repository.listEvaluations().map((entry) => {
+			const policy = json(entry.policyJson) as { title?: string; text?: string; verification?: Record<string, boolean> } | null;
+			return {
+				...entry,
+				// Flattened for the review card: the UI should not have to parse JSON to decide whether
+				// a candidate is verifiable, and the three recorded facts are the decision.
+				title: typeof policy?.title === "string" ? policy.title : null,
+				text: typeof policy?.text === "string" ? policy.text : null,
+				verification: policy?.verification ?? null,
+			};
+		}),
+	};
+}
+
+/** Promote an inferred candidate; the repository enforces the stored verification facts. */
+function promoteSuperagentEvaluation(evaluationId: string): { accepted: true; ticket: { id: string; title: string }; assignmentId: string } {
+	assertNodeWritesEnabled();
+	const assignmentId = `asg-${randomUUID()}`;
+	const result = repository.promoteCandidate(evaluationId, {
+		ticketId: `cand-${randomUUID()}`,
+		assignmentId,
+		profileId: "coding",
+		createdAt: new Date().toISOString(),
+	});
+	// Without the monitor the queued assignment would sit untouched until the next daemon restart
+	// swept it via recoverQueuedSuperagentTickets — the same treatment every other ticket path gets.
+	ensureTicketMonitor(result.ticket.id, assignmentId);
+	return { accepted: true, ticket: result.ticket, assignmentId };
 }
 
 /** Admit a local explicit request and execute it in an isolated Pi worktree. */
-	async function submitSuperagentTicket(conversationId: string, text: string, cwd: string, triggerOrProfile?: SuperagentAdmissionContext["triggerContext"] | string, requestedProfileId = "auto"): Promise<{ accepted: true; duplicate?: boolean; ticket: { id: string; title: string }; profileId: WorkerProfileId; routeReason?: string }> {
+	async function submitSuperagentTicket(conversationId: string, text: string, cwd: string, triggerOrProfile?: SuperagentAdmissionContext["triggerContext"] | string, requestedProfileId = "auto"): Promise<{ accepted: true; duplicate?: boolean; ticket: { id: string; title: string }; profileId: WorkerProfileId; routeReason?: string; candidate?: boolean }> {
 	assertNodeWritesEnabled();
-	const triggerContext = typeof triggerOrProfile === "object" ? triggerOrProfile : undefined;
+	const triggerContext = typeof triggerOrProfile === "object" && triggerOrProfile !== null ? triggerOrProfile as SuperagentAdmissionContext["triggerContext"] : undefined;
 	const requested = typeof triggerOrProfile === "string" ? triggerOrProfile : requestedProfileId;
 	const input = WorkTicketAdmissionSchema.parse({ conversationId, text, cwd, profileId: "coding" });
 	const body = input.text;
@@ -75,6 +103,21 @@ function listSuperagentEvaluations(): { evaluations: Record<string, unknown>[] }
 	const assignmentId = randomUUID();
 	const now = new Date().toISOString();
 	const title = body.split(/\r?\n/)[0]!.trim().slice(0, 180) || "SuperAgent task";
+	// The two-level gate only for triggers whose event actor cannot be verified: their payload is
+	// data that claims to be a task, and it becomes an inferred candidate instead of a ticket.
+	// A trigger sourced from the local user's own configured rules carries that user's intent and
+	// admits directly. Nothing starts until the candidate is promoted.
+	if (triggerContext && triggerContext.actorVerified === false) {
+		const candidateResult = repository.admitCandidate({
+			id: ticketId, source: `runtime_trigger:${triggerContext.sourceTopic}`, threadId, cwd: workspacePath,
+			title, text: body, profileId: admission.profileId,
+			verification: { actorVerified: false, threadOwned: true, noSelfAssertedInstructions: true },
+			createdAt: now,
+		});
+		if (candidateResult.duplicate) return { accepted: true, duplicate: true, ticket: { id: ticketId, title }, profileId: routed.profileId };
+		// Nothing is queued, nothing runs, until a person verifies it.
+		return { accepted: true, ticket: { id: ticketId, title }, profileId: routed.profileId, candidate: true as const, ...(requested === "auto" ? { routeReason: routed.reason } : {}) };
+	}
 	const admissionResult = repository.admitTicket({ ticketId, assignmentId, threadId, text: body, cwd: workspacePath, title, profileId: admission.profileId, route: { requested: requested === "coding" || requested === "review" ? requested : "auto", reason: routed.reason }, triggerContext, createdAt: now });
 	if (admissionResult.duplicate) return { accepted: true, duplicate: true, ticket: admissionResult.ticket, profileId: routed.profileId, ...(requested === "auto" ? { routeReason: routed.reason } : {}) };
 	try {
@@ -208,6 +251,7 @@ return {
 	submitSuperagentTicket, recoverInterruptedSuperagentTickets, recoverQueuedSuperagentTickets,
 	reviewSuperagentEvaluation, acknowledgeSuperagentNotification, manageSuperagentInput,
 	enqueueSuperagentFollowUp, closeSuperagentTicket, stopSuperagentTicket,
+	promoteSuperagentEvaluation,
 	ensureTicketMonitor,
 };
 }

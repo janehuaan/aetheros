@@ -149,6 +149,7 @@ import type {
 	GitStatusResult,
 	ImageContent,
 	ImportSkillResult,
+	McpConnectorAudit,
 	McpServerFormConfig,
 	McpServerProbeResult,
 	MediaSaveInput,
@@ -335,6 +336,10 @@ export const desktopApi = {
 		call<ConversationCapabilities>("toggle_mcp_server", { serverName, enabled, instanceId }),
 	testMcpServer: (serverName: string, instanceId?: string) =>
 		call<McpServerProbeResult>("test_mcp_server", { serverName, instanceId }, 1),
+	auditMcpConnectors: (instanceId?: string, options?: { perServerTimeoutMs?: number; probe?: boolean }) =>
+		call<McpConnectorAudit>("audit_mcp_connectors", { instanceId, ...options }, 5),
+	mcpPoolHealth: () =>
+		call<{ poolSize: number; entries: Array<{ key: string; warm: boolean; activeLeases: number; toolCount: number; broken: boolean; hasIdleTimer: boolean }>; cooldowns: Array<{ key: string; error: string; retryAt: number }> }>("mcp_pool_health"),
 	authorizeMcpServer: (serverName: string) =>
 		call<{ status: "authorized" | "redirect"; authorizeUrl?: string }>("authorize_mcp_server", { serverName }, 1),
 	clearMcpAuthorization: (serverName: string) => call<boolean>("clear_mcp_authorization", { serverName }, 1),
@@ -531,6 +536,11 @@ const res = isMacOS
 		call<{ success: boolean }>("delete_personal_goal", { id }),
 	getTodayBriefing: () =>
 		call<TodayBriefing>("get_today_briefing"),
+	tailscaleStatus: () => call<TailscaleStatus>("tailscale_status", undefined, 2),
+	tailscaleStart: (hostname = "aetheros", port = 8765) => call<TailscaleStatus>("tailscale_start", { hostname, port }, 2),
+	tailscaleStop: () => call<{ running: boolean }>("tailscale_stop", undefined, 2),
+	getIntelStream: (limit = 80) => call<{ messages: IntelStreamMessage[]; lastPushAt?: string }>("intel_stream", { limit }),
+	replyIntel: (text: string) => call<{ message: IntelStreamMessage }>("intel_reply", { text }),
 	getTechFeed: (params?: { topic?: "all" | "ai-agent" | "ai" | "tech"; forceRefresh?: boolean; limit?: number }) =>
 		call<TechFeedResponse>("get_tech_feed", params),
 	listActionCards: (status?: string, limit = 50) =>
@@ -552,7 +562,8 @@ const res = isMacOS
 	listSuperagentNotifications: (after = 0) => call<{ notifications: Array<{ sequence: number; threadId: string; payload: string; acknowledged: boolean }> }>("list_superagent_notifications", { after }),
 	manageSuperagentInput: (ticketId: string, text: string, inputId: string) => call<{ accepted: boolean }>("superagent_manage_input", { ticketId, text, inputId }),
 	closeSuperagentTicket: (ticketId: string) => call<{ success: boolean }>("superagent_close_ticket", { ticketId }),
-	listSuperagentEvaluations: () => call<{ evaluations: Array<{ id: string; threadId: string; source: string; state: string; result?: string | null; policyRevision: number }> }>("list_superagent_evaluations"),
+	listSuperagentEvaluations: () => call<{ evaluations: Array<{ id: string; threadId: string; source: string; state: string; result?: string | null; policyRevision: number; policyJson?: string; title?: string | null; text?: string | null; verification?: Record<string, boolean> | null }> }>("list_superagent_evaluations"),
+	promoteSuperagentEvaluation: (evalId: string) => call<{ accepted: boolean; ticket: { id: string; title: string }; assignmentId: string }>("superagent_promote_evaluation", { evalId }),
 	reviewSuperagentEvaluation: (evalId: string, dismiss = false) => call<{ success: boolean }>("superagent_review_evaluation", { evalId, dismiss }),
 	superagentFollowUp: (conversationId: string, ticketId: string, text: string, inputId: string) =>
 		call<{ accepted: boolean; inputId: string; duplicate: boolean; input?: { state: string; result?: string | null } }>("superagent_follow_up", { conversationId, ticketId, text, inputId }),
@@ -856,8 +867,9 @@ const res = isMacOS
 		call<{ ok: boolean; status?: GitStatusResult; error?: string }>("git_resolve_conflict", opts),
 	applyDiffHunks: (opts: { cwd?: string; filename: string; hunks: any[] }) =>
 		call<{ success: boolean; appliedCount?: number; error?: string }>("apply_diff_hunks", opts),
-	spawnSubagent: (opts: { goal: string; role?: string; cwd?: string; timeout_secs?: number }) =>
+	spawnSubagent: (opts: { goal: string; role?: string; cwd?: string; timeout_secs?: number; sessionId?: string; requestId?: string; parentRequestId?: string }) =>
 		call<{ success: boolean; role?: string; goal?: string; summary?: string; error?: string }>("spawn_subagent", opts),
+	cancelSubagent: (requestId: string) => call<{ cancelled: boolean }>("cancel_subagent", { requestId }),
 
 	// ── System Operations ───────────────────────────────────────────────
 	getSystemTelemetry: () =>
@@ -958,8 +970,9 @@ const res = isMacOS
 	},
 
 	// ── Auto-Pilot Autonomous Delivery & Self-Healing Loop ──────────────────────────
-	startAutoPilotTask: (opts: { cwd?: string; prompt: string; testCommand?: string; maxIterations?: number }) =>
+	startAutoPilotTask: (opts: { cwd?: string; prompt: string; testCommand?: string; maxIterations?: number; subagentId?: string; parentRequestId?: string }) =>
 		call<AutoPilotTask>("start_autopilot_task", opts),
+	listSubagents: () => call<{ tasks: Array<{ id: string; parentId: string | null; kind: "readonly" | "write" | "swarm"; title: string; status: "running" | "done" | "failed"; startedAt: number; finishedAt?: number; summary?: string; nodes: Array<{ id: string; parentId: string | null; kind: "task" | "tool" | "message" | "step"; title: string; detail?: string; status: "running" | "done" | "failed"; isError?: boolean; at: number }> }> }>("list_subagents"),
 	getAutoPilotStatus: (opts: { taskId: string }) =>
 		call<{ task: AutoPilotTask | null }>("get_autopilot_status", opts),
 	mergeAutoPilotTask: (opts: { taskId: string }) =>
@@ -1213,8 +1226,26 @@ export interface RuntimeUpdateCheckResult {
 	assetSize?: number;
 }
 
+export type TailscaleStatus = {
+	running: boolean;
+	hostname?: string;
+	ip?: string;
+	url?: string;
+	authUrl?: string;
+	error?: string;
+};
+
+export type IntelStreamMessage = {
+	id: string;
+	role: "assistant" | "user";
+	content: string;
+	createdAt: string;
+	kind?: "digest" | "hourly" | "breaking";
+};
+
 export type TechFeedCategory = "ai-agent" | "ai" | "tech";
 export type TechFeedTopic = "all" | TechFeedCategory;
+export type TechFeedKind = "news" | "paper" | "repo";
 
 export interface TechFeedItem {
 	id: string;
@@ -1222,10 +1253,16 @@ export interface TechFeedItem {
 	url: string;
 	source: string;
 	category: TechFeedCategory;
+	kind: TechFeedKind;
+	company?: string;
 	publishedAt: string;
 	score?: number;
 	commentsCount?: number;
 	summary?: string;
+	stars?: number;
+	language?: string;
+	relevance?: number;
+	matchReasons?: string[];
 }
 
 export interface TechFeedResponse {
@@ -1233,6 +1270,8 @@ export interface TechFeedResponse {
 	fetchedAt: string;
 	sources: string[];
 	partialError?: string;
+	unavailable?: string[];
+	interests?: Array<{ id: string; label: string; weight: number }>;
 }
 
 export interface RuntimeUpdateProgress {

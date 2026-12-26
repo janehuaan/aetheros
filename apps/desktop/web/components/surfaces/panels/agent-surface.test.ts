@@ -132,7 +132,7 @@ describe("AgentSurface honest safety telemetry", () => {
 		await refresh();
 
 		const markup = html();
-		expect(markup).toContain("Agent 控制中心");
+		expect(markup).toContain("Daemon 控制台");
 		expect(markup).toContain("未获取系统遥测");
 		expect(markup).not.toContain("5.0 / 16.0 GB");
 	});

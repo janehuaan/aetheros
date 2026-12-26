@@ -111,6 +111,10 @@ export function LivingStageFilmstrip({
 	return (
 		<div className={`ls-filmstrip-bar${embedded ? " is-header-embedded" : ""}`}>
 			<div className="ls-filmstrip-nav">
+				{/* The header-embedded stepper omits the arrows: keyboard ← / → steps
+				   scenes (window-level listener), and dropping the buttons keeps the
+				   strip clear of the header's side columns. */}
+				{!embedded && (
 				<button
 					type="button"
 					className="ls-nav-arrow"
@@ -121,6 +125,7 @@ export function LivingStageFilmstrip({
 				>
 					<ChevronLeft size={13} />
 				</button>
+				)}
 				<div ref={trackRef} className="ls-filmstrip-track" role="tablist" aria-label="对话场景分镜">
 					{visibleEntries.map(({ scene: sc, idx }) => {
 						const isCurrent = idx === clampedSceneIdx;
@@ -143,6 +148,7 @@ export function LivingStageFilmstrip({
 						);
 					})}
 				</div>
+				{!embedded && (
 				<button
 					type="button"
 					className="ls-nav-arrow"
@@ -156,6 +162,7 @@ export function LivingStageFilmstrip({
 				>
 					<ChevronRight size={13} />
 				</button>
+				)}
 				{hasBookmarks && onToggleBookmarkFilter && (
 					<button
 						type="button"

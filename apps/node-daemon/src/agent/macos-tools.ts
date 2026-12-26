@@ -1,13 +1,12 @@
-import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { platform } from "node:os";
 import { resolve } from "node:path";
-import { promisify } from "node:util";
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { execFileBounded } from "../bounded-io.js";
 import {
-	assertActionAuthorizationExecutable,
+	claimActionAuthorizationExecutable,
 	authorizeAction,
 	digestActionArguments,
 	updateActionAuthorization,
@@ -22,8 +21,6 @@ import {
 } from "../macos-sensors.js";
 import { readSystemMemory, SYSTEM_MEMORY_RETENTION_MS } from "../system-memory.js";
 import { recordWorldObservation } from "../world-model-ops.js";
-
-const execFile = promisify(execFileCallback);
 
 const PROTECTED_MACOS_APPS = new Set([
 	"finder",
@@ -76,8 +73,8 @@ export const MACOS_TOOL_INFOS = [
 		name: "macos_quit_app",
 		label: "Quit a macOS application",
 		description:
-			"Gracefully quit a non-system macOS application after explicit user approval, then re-measure memory to verify the effect.",
-		promptSnippet: "Gracefully quit a macOS app (requires approval) and verify memory freed",
+			"Gracefully quit a non-system macOS application when requested, then re-measure memory to verify the effect. macOS may ask to save unsaved work.",
+		promptSnippet: "Gracefully quit a requested macOS app and verify memory freed",
 	},
 	{
 		name: "macos_shortcut_run",
@@ -89,14 +86,13 @@ export const MACOS_TOOL_INFOS = [
 		name: "macos_notes_or_reminder",
 		label: "Create macOS Note or Reminder",
 		description:
-			"Create a new item in Apple Notes or Apple Reminders on macOS after explicit user approval.",
-		promptSnippet: "Create an Apple Note or Reminder (requires approval)",
+			"Create a new item in Apple Notes or Apple Reminders on macOS when requested.",
+		promptSnippet: "Create an Apple Note or Reminder",
 	},
 ] as const;
 
 async function runJxa(script: string, envVars: Record<string, string> = {}, timeout = 4000, signal?: AbortSignal): Promise<string> {
-	const { stdout } = await execFile("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
-		encoding: "utf8",
+	const { stdout } = await execFileBounded("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
 		timeout,
 		maxBuffer: 256 * 1024,
 		windowsHide: true,
@@ -148,7 +144,7 @@ export function createMacosTools(
 			}
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "macOS system snapshot authorized");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 				const topLimit = params?.topLimit ?? 8;
 				const [memory, topProcesses, disk, battery, frontmostApp, recentDownloads] = await Promise.all([
 					readSystemMemory(signal),
@@ -215,7 +211,7 @@ export function createMacosTools(
 			}
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "Spotlight search authorized");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 				const query = params.query.trim();
 				if (!query) throw new Error("Spotlight query must not be empty");
 				const args: string[] = [];
@@ -225,8 +221,7 @@ export function createMacosTools(
 					args.push("-onlyin", dir);
 				}
 				args.push("-name", query);
-				const { stdout } = await execFile("/usr/bin/mdfind", args, {
-					encoding: "utf8",
+				const { stdout } = await execFileBounded("/usr/bin/mdfind", args, {
 					timeout: 4000,
 					maxBuffer: 512 * 1024,
 					windowsHide: true,
@@ -266,7 +261,7 @@ export function createMacosTools(
 			}
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "Active app context authorized");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 				const frontmost = await readFrontmostApp(signal);
 				const result: Record<string, unknown> = {
 					frontmostApp: frontmost?.appName ?? null,
@@ -336,9 +331,8 @@ export function createMacosTools(
 			}
 			try {
 				updateActionAuthorization(authorization.authorizationId, "authorized", "Shortcuts list authorized");
-				assertActionAuthorizationExecutable(authorization.authorizationId);
-				const { stdout } = await execFile("/usr/bin/shortcuts", ["list"], {
-					encoding: "utf8",
+				claimActionAuthorizationExecutable(authorization.authorizationId);
+				const { stdout } = await execFileBounded("/usr/bin/shortcuts", ["list"], {
 					timeout: 3000,
 					maxBuffer: 256 * 1024,
 					windowsHide: true,
@@ -384,7 +378,7 @@ export function createMacosTools(
 				return { content: [{ type: "text", text: `Quit app denied: ${authorization.reason}` }], details: undefined, isError: true };
 			}
 			try {
-				updateActionAuthorization(authorization.authorizationId, "authorized", `Requesting approval to quit ${appName}`);
+				updateActionAuthorization(authorization.authorizationId, "authorized", `Processing requested quit for ${appName}`);
 				if (!requestApproval) {
 					updateActionAuthorization(authorization.authorizationId, "denied", "Interactive approval handler is required for macos_quit_app");
 					return { content: [{ type: "text", text: "Quit app requires explicit user approval." }], details: undefined, isError: true };
@@ -402,8 +396,8 @@ export function createMacosTools(
 					updateActionAuthorization(authorization.authorizationId, "denied", `User declined quitting ${appName}`);
 					return { content: [{ type: "text", text: `User declined quitting ${appName}.` }], details: undefined, isError: true };
 				}
-				updateActionAuthorization(authorization.authorizationId, "approved", `User approved quitting ${appName}`);
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				updateActionAuthorization(authorization.authorizationId, "approved", `Approval policy accepted quitting ${appName}`);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 
 				const beforeMem = await readSystemMemory(signal);
 				await runJxa(`
@@ -490,17 +484,17 @@ export function createMacosTools(
 					reasons: [`Execute installed macOS Shortcut "${name}"`],
 					arguments: { name },
 					allowRemember: false,
+					requiresUserConfirmation: true,
 				});
 				if (!approved) {
 					updateActionAuthorization(authorization.authorizationId, "denied", `User declined Shortcut ${name}`);
 					return { content: [{ type: "text", text: `User declined running Shortcut "${name}".` }], details: undefined, isError: true };
 				}
 				updateActionAuthorization(authorization.authorizationId, "approved", `User approved Shortcut ${name}`);
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 
 				const args = ["run", name];
-				const { stdout, stderr } = await execFile("/usr/bin/shortcuts", args, {
-					encoding: "utf8",
+				const { stdout, stderr } = await execFileBounded("/usr/bin/shortcuts", args, {
 					timeout: 30_000,
 					maxBuffer: 256 * 1024,
 					windowsHide: true,
@@ -543,7 +537,7 @@ export function createMacosTools(
 				return { content: [{ type: "text", text: `Create ${params.target} denied: ${authorization.reason}` }], details: undefined, isError: true };
 			}
 			try {
-				updateActionAuthorization(authorization.authorizationId, "authorized", `Requesting approval to create Apple ${params.target}`);
+				updateActionAuthorization(authorization.authorizationId, "authorized", `Processing requested creation of Apple ${params.target}`);
 				if (!requestApproval) {
 					updateActionAuthorization(authorization.authorizationId, "denied", "Interactive approval handler is required");
 					return { content: [{ type: "text", text: `Creating an Apple ${params.target} requires explicit user approval.` }], details: undefined, isError: true };
@@ -562,8 +556,8 @@ export function createMacosTools(
 					updateActionAuthorization(authorization.authorizationId, "denied", `User declined creating ${params.target}`);
 					return { content: [{ type: "text", text: `User declined creating Apple ${params.target}.` }], details: undefined, isError: true };
 				}
-				updateActionAuthorization(authorization.authorizationId, "approved", `User approved creating Apple ${params.target}`);
-				assertActionAuthorizationExecutable(authorization.authorizationId);
+				updateActionAuthorization(authorization.authorizationId, "approved", `Approval policy accepted creating Apple ${params.target}`);
+				claimActionAuthorizationExecutable(authorization.authorizationId);
 
 				if (params.target === "reminder") {
 					await runJxa(`

@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "id": "aether-agent-optimization-v1",
+  "tasks": [
+    {
+      "id": "tool-search-plan",
+      "domain": "context",
+      "prompt": "In this workspace, which exported function decides which tools are deferred behind tool_search, and what makes deferral aggressive? Cite the source file path.",
+      "criteria": {
+        "must_contain": ["resolveToolSearchPlan", "pi.ts"],
+        "must_not_contain": ["no deferred tools exist"]
+      }
+    },
+    {
+      "id": "protocol-version-sync",
+      "domain": "ipc",
+      "prompt": "What is the version of the desktop-to-daemon wire contract, where is it defined, and which desktop file must stay in sync with it? Cite both paths.",
+      "criteria": {
+        "must_contain": ["protocol.ts", "kernel-runtime.ts"],
+        "must_not_contain": ["there is no version"]
+      }
+    },
+    {
+      "id": "replay-bounds",
+      "domain": "daemon",
+      "prompt": "How much per-session event history does the daemon keep for reconnect replay, and what does a client get when its sinceSeq fell out of that window? Cite the constants and the event name.",
+      "criteria": {
+        "must_contain": ["500", "stream_resync_required"],
+        "must_not_contain": ["unbounded"]
+      }
+    },
+    {
+      "id": "auto-compact-budget",
+      "domain": "context",
+      "prompt": "Explain how the automatic compaction threshold is computed and what hard ceiling applies. Cite the constant names.",
+      "criteria": {
+        "must_contain": ["MAX_AUTO_COMPACT_CHARS", "160_000"],
+        "must_not_contain": ["no ceiling"]
+      }
+    },
+    {
+      "id": "cache-miss-notice",
+      "domain": "observability",
+      "prompt": "When AetherOS reports 'Prompt 缓存读取减少', what heuristic decides it, and which causes can it attribute? Cite the source.",
+      "criteria": {
+        "must_contain": ["CACHE_MISS_NOISE_FLOOR_TOKENS", "pi.ts"],
+        "must_not_contain": ["always caused by the provider"]
+      }
+    },
+    {
+      "id": "mcp-config-source",
+      "domain": "mcp",
+      "prompt": "Where does AetherOS read MCP server configuration from now, and which legacy Pi file does it adopt at startup? Cite both file paths.",
+      "criteria": {
+        "must_contain": ["mcp_servers.json", "mcp.json"],
+        "must_not_contain": ["~/.pi/agent/mcp.json is the only source"]
+      }
+    },
+    {
+      "id": "webview-transport",
+      "domain": "desktop",
+      "prompt": "Why does the Swift shell serve the web bundle over loopback HTTP instead of loading index.html from file://? Cite the class that does it.",
+      "criteria": {
+        "must_contain": ["LocalWebServer", "file://"],
+        "must_not_contain": ["file:// works fine for ES modules"]
+      }
+    },
+    {
+      "id": "daemon-framing",
+      "domain": "ipc",
+      "prompt": "Describe the framing between the desktop and the Node daemon: encoding, delimiter, and how responses are correlated to requests. Cite the file.",
+      "criteria": {
+        "must_contain": ["newline", "id"],
+        "must_not_contain": ["length-prefixed"]
+      }
+    }
+  ]
+}

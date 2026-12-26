@@ -1,7 +1,7 @@
-# OpenPI Agent OS 可行性方案 (Feasibility Plan)
+# AetherOS Agent OS 可行性方案 (Feasibility Plan)
 
 > 输入：用户明确要求「打造一个个人 Agent 助理，并规划 Agent OS 的可行性」，并指出当前改造"还是原来的方向"。
-> 关系：本文件是 `OPENPI_PERSONAL_AGENT_OS_SPEC_v1.1.md`（架构规范）的**落地可行性 + 路线图**补充，不重复其分层定义。
+> 关系：本文件是 `AETHER_PERSONAL_AGENT_OS_SPEC_v1.1.md`（架构规范）的**落地可行性 + 路线图**补充，不重复其分层定义。
 
 ---
 
@@ -42,10 +42,10 @@
 | 主动决策（去抖 → 熔断门禁 → 决策矩阵 → 落库/广播） | `proactive_loop` / `decision` | ✅ |
 | 行动卡片（稳定 ID、可 dismiss、可一键执行） | `action_cards` 表 + `list/dismiss_action_card` | ✅ |
 | 统一执行网关（权限 + 预算预扣 + 超时 + 熔断） | `gateway` + `Dispatcher` 注入 | ✅ |
-| 熔断器 / 分层预算 / 十大不变量看门狗 | `openpi-safety` | ✅ |
-| 7 维记忆 + 半衰期衰减 + 1500 token 切片 | `openpi-memory` | ✅ |
-| 长程目标状态机（7 态、进度、跨会话） | `openpi-state::goal` | ✅ |
-| 调度器（定时任务 → 运行记录 PID/exit/结果） | `openpi-scheduler` + `snapshot.runs` | ✅ |
+| 熔断器 / 分层预算 / 十大不变量看门狗 | `aether-safety` | ✅ |
+| 7 维记忆 + 半衰期衰减 + 1500 token 切片 | `aether-memory` | ✅ |
+| 长程目标状态机（7 态、进度、跨会话） | `aether-state::goal` | ✅ |
+| 调度器（定时任务 → 运行记录 PID/exit/结果） | `aether-scheduler` + `snapshot.runs` | ✅ |
 | 多 agent 实例 + 局域网遥控 + 云同步 | `supervisor` / `lan` / `cloud_sync` | ✅ |
 
 **判定：Agent OS 的"内核"已经存在，缺口几乎全在"外壳（Shell）"和"状态收敛"。**
@@ -70,18 +70,18 @@
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│  ⬤ OpenPI   ● 在线 24/7        ⌘K 搜索        🔔 3      [Jane]            │  ← 系统顶栏
+│  ⬤ AetherOS   ● 在线 24/7        ⌘K 搜索        🔔 3      [Jane]            │  ← 系统顶栏
 ├──────────┬───────────────────────────────────────────────────────────────┤
 │ ◉ Now    │  NOW · 世界状态                                                │
 │ ▤ Tasks  │  ┌─────────────────────────────────────────────────────────┐  │
-│ ≡ Activity│  │ 我知道：openpi-next 有 73 个文件未提交                  │  │
+│ ≡ Activity│  │ 我知道：aetheros 有 73 个文件未提交                  │  │
 │ ◈ Memory │  │ 我在做：审查未提交变更（Run #4821 · 运行中 12s）        │  │
 │ ▣ Projects│ │ 我建议：先审查 3 个高风险文件再提交                     │  │
 │ ⌘ Chat   │  │                          [执行] [忽略] [看详情]        │  │
 ├──────────┤  └─────────────────────────────────────────────────────────┘  │
 │ 后台进程  │  ▤ 任务板（目标 → 任务 → 运行）                                │
 │ ● 3 运行  │  ┌───────────────┬──────────┬────────┬────────────────────┐  │
-│ ◐ 1 待确认│  │ OpenPI 架构改造│ 72%      │ 运行中 │ ⏸ 中止  ↻ 重跑     │  │
+│ ◐ 1 待确认│  │ AetherOS 架构改造│ 72%      │ 运行中 │ ⏸ 中止  ↻ 重跑     │  │
 │ ○ 0 受阻  │  │ macosvir 重构  │ 41%      │ 待确认 │ ✓ 批准             │  │
 ├──────────┤  └───────────────┴──────────┴────────┴────────────────────┘  │
 │ 事件流    │  ≡ 事件流（真实数据，非演示）                                  │
@@ -110,7 +110,7 @@ Layer 4  Surfaces（应用）
 Layer 3  OS State Tree（单一真源）
          useAgentOS() ← 订阅 daemon 事件 + 合并 snapshot/goals/runs/cards，输出一棵树
 Layer 2  能力层：现有 daemon IPC（subscribe_events / list_* / execute_through_gateway / …）
-Layer 1  Execution Core（openpi-engine / openpi-tools）—— 冻结，零修改
+Layer 1  Execution Core（aether-engine / aether-tools）—— 冻结，零修改
 ```
 
 **铁律不变**：Layer 1 继续冻结；个人智能层对底层的调用仍只走 Execution Gateway。

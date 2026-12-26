@@ -74,6 +74,24 @@ export async function clearJevRuntimeBlocks(): Promise<{ cleared: boolean }> {
 	return { cleared: true };
 }
 
+/**
+ * Hard ceiling for one tool result before it enters history.
+ *
+ * Command capture allows 4 MiB, and Jev compression keeps ~50 lines but does not cap the width of
+ * a line, so a single wide log or JSON dump could still become a six-figure-token message that is
+ * re-sent on every later call. Head and tail are kept because they carry the command echo and the
+ * final error; the middle can always be re-read with a narrower command.
+ */
+export const MAX_TOOL_RESULT_CHARS = 24_000;
+
+export function boundToolResultText(text: string, limit = MAX_TOOL_RESULT_CHARS): string {
+	if (text.length <= limit) return text;
+	const head = Math.floor(limit * 0.6);
+	const tail = Math.max(0, limit - head);
+	const omitted = text.length - head - tail;
+	return `${text.slice(0, head)}\n\n[... ${omitted} characters omitted from this tool result; rerun a narrower command or read a sliced range to see them ...]\n\n${text.slice(-tail)}`;
+}
+
 function textContent(result: AgentToolResult): string {
 	return result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
 }
@@ -121,8 +139,14 @@ export async function wrapJevTools<T extends { name: string; execute: (...args: 
 				const result = await execute(...args);
 				const output = textContent(result);
 				const processed = await processJevOutput(output);
+				// A timed-out command is where agents burn the most wall clock: the same full build
+				// or suite is retried unchanged and times out again. Make the next step explicit.
+				const timeoutHint = /Command timed out after \d+ seconds/i.test(output)
+					? "\n\n[timeout guidance] Do not rerun this command unchanged. Narrow the scope (one test file, a filter, a smaller target) or pass a larger explicit `timeout` only when the work is genuinely long."
+					: "";
+				const boundedText = boundToolResultText(processed.compressed.content) + timeoutHint;
 				const content: AgentToolResult["content"] = result.content.filter((item) => item.type === "image");
-				if (result.content.some((item) => item.type === "text")) content.unshift({ type: "text", text: processed.compressed.content });
+				if (result.content.some((item) => item.type === "text")) content.unshift({ type: "text", text: boundedText });
 				if (processed.leak.has_leaks || processed.compressed.was_compressed) {
 					await recordJevAuditEventSafely(processed.leak.has_leaks ? "output_sanitized" : "output_compressed", command, processed.leak.redacted_types.join(", "), { sessionId, toolName: tool.name, secretCount: processed.leak.leak_count, tokensSaved: processed.compressed.estimated_tokens_saved });
 				}

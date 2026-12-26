@@ -52,14 +52,14 @@ function taskLimitReasonLabel(reason: string): string {
 }
 
 export function TasksSurface({
-	tasks,
-	taskCount,
+	tasks = [],
+	taskCount = 0,
 	selectedTask,
-	taskRuns,
+	taskRuns = [],
 	selectedRun,
-	traceEvents,
-	filter,
-	query,
+	traceEvents = [],
+	filter = "all",
+	query = "",
 	log,
 	busy,
 	onFilterChange,

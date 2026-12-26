@@ -259,10 +259,21 @@ export function formatConversationTime(value?: string): string {
 	return new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric" }).format(date);
 }
 
+/** Render a plain daily cron (`M H * * *`, evaluated in UTC by the daemon) in local time. */
+function dailyCronLocalTime(expression: string): string | undefined {
+	const fields = expression.trim().split(/\s+/);
+	if (fields.length !== 5) return undefined;
+	const [minute, hour, dom, month, dow] = fields;
+	if (!/^\d+$/.test(minute!) || !/^\d+$/.test(hour!) || dom !== "*" || month !== "*" || dow !== "*") return undefined;
+	const reference = new Date(Date.UTC(2020, 0, 1, Number(hour), Number(minute)));
+	const localHour = String(reference.getHours()).padStart(2, "0");
+	const localMinute = String(reference.getMinutes()).padStart(2, "0");
+	return `每天 ${localHour}:${localMinute}`;
+}
+
 export function scheduleLabel(task: TaskDefinition): string {
-	return task.schedule.kind === "once"
-		? `单次 · ${formatDate(task.schedule.runAt)}`
-		: `Cron · ${task.schedule.expression}`;
+	if (task.schedule.kind === "once") return `单次 · ${formatDate(task.schedule.runAt)}`;
+	return dailyCronLocalTime(task.schedule.expression) ?? `Cron · ${task.schedule.expression}`;
 }
 
 export type DateGroupKey = "today" | "yesterday" | "week" | "earlier";
@@ -1335,6 +1346,8 @@ export const LOCAL_SLASH: LocalSlashCommand[] = [
 
 	// 多智能体：/swarm 由 daemon 直接派活，不走模型转述（@ 留给文件引用）
 	{ id: "swarm", match: /^\/swarm(?:\s+([\s\S]+))?$/i, label: "/swarm", hint: "/swarm 修一下 lexer 测试 —— 它自己决定拆几个 agent；单独 /swarm 看谁在等", kind: "insert" },
+	// 旁路子代理：不占用当前回合，完成后把结论并回当前对话
+	{ id: "btw", match: /^\/(btw|旁问)(?:\s+([\s\S]+))?$/i, label: "/btw", hint: "/btw 这个问题（只读）或 /btw --write 改代码（隔离 worktree，人工 review）", kind: "action" },
 
 	// 模型与思考配置
 	{ id: "model", match: /^\/(model|模型)(?:\s+([\s\S]+))?$/i, label: "/模型", hint: "切换大模型 [/模型 模型名] 或弹出选择器", kind: "action" },

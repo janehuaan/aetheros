@@ -23,6 +23,9 @@ describe("IPC retry policy", () => {
 		expect(shouldRetryIpcCall("send_message", { submissionId: "submission-1" }, "Jev denied this request")).toBe(false);
 		expect(shouldRetryIpcCall("delete_conversation", {}, "Daemon disconnected")).toBe(false);
 		expect(shouldRetryIpcCall("steer_conversation", {}, "Daemon disconnected")).toBe(false);
+		for (const channel of ["fork_conversation", "compact_conversation", "conversation_dispatch", "respond_conversation_ui", "superagent_submit"]) {
+			expect(shouldRetryIpcCall(channel, {}, "Daemon disconnected"), channel).toBe(false);
+		}
 	});
 
 	it("retries retry_last_turn on transport failures only when carrying a non-empty submissionId", () => {

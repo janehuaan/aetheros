@@ -17,12 +17,17 @@ export function withOptimisticMessage(
 	optimistic?: ConversationMessage,
 ): ConversationMessage[] {
 	if (!optimistic) return messages;
-	const tail = messages.slice(-4);
 	// 纯附件消息（只有图片、没有文字）也要立刻显示：它没有文本可比对，
 	// 只能在日志里已经出现「同样没有文本的用户消息」时才让位给权威版本。
-	const alreadyStored = tail.some(
+	//
+	// 匹配范围是「发送时刻之后到达的全部消息」，不是尾部固定几条。一轮 agent 任务的
+	// assistant 调用和工具结果通常远超 4 条，只要用户消息被挤出窗口，乐观副本就会被
+	// 再次追加到末尾——屏幕上出现一条幻影消息盖在最新内容之后，舞台也会为它建出
+	// 一个幻影场景，而日志里真正的那条反而不显示。
+	const sentAt = optimistic.timestamp;
+	const alreadyStored = messages.some(
 		(message) => message.role === "user" &&
-			(optimistic.timestamp === undefined || message.timestamp === undefined || message.timestamp >= optimistic.timestamp) &&
+			(sentAt === undefined || message.timestamp === undefined || message.timestamp >= sentAt) &&
 			conversationContentMatches(message.content, optimistic.content),
 	);
 	return alreadyStored ? messages : [...messages, optimistic];

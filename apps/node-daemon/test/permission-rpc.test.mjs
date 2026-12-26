@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
+import { trackSpawnedDaemon } from "./helpers/isolated-daemon.mjs";
 
 function request(socketPath, payload) {
 	return new Promise((resolve, reject) => {
@@ -87,9 +88,9 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		}
 	};
 	const start = async () => {
-		daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+		daemon = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath }, stdio: ["ignore", "ignore", "pipe"],
-		});
+		}))
 		daemon.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk.toString()}`.slice(-4000); });
 		await waitFor(async () => {
 			if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(stderr);
@@ -125,7 +126,7 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		await writeFile(join(workspace, "known.txt"), "gateway fixture file contents\n");
 		await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
 		await writeFile(join(dataDir, "agent", "models.json"), JSON.stringify({ providers: { mock: { name: "Fixture", baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, apiKey: "fixture-key", models: [{ id: "fixture" }] } } }));
-		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/fixture", autoMemory: false, jev: { defenseMode: "confirm_all" } }));
+		await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/fixture", autoMemory: false, jev: { defenseMode: "confirm_all" }, approval: { ttlMs: 60_000 } }));
 		await start();
 		const created = await request(socketPath, { type: "create_session", cwd: workspace, mode: "code" });
 		assert.equal(created.ok, true, created.error);
@@ -235,8 +236,8 @@ test("Pi defaults to bypass and always-allow decisions survive restart without c
 		const pending = await waitFor(() => events.slice(timeoutOffset).find((event) => event.event?.type === "jev_confirmation_requested"));
 		const startedWaiting = Date.now();
 		await waitFor(() => events.slice(timeoutOffset).find((event) => event.event?.type === "jev_confirmation_resolved" && event.event.requestId === pending.event.requestId && event.event.state === "expired"), 65_000);
-		await waitFor(async () => ["cancelled", "failed"].includes((await query("SELECT status FROM conversation_submissions WHERE session_id=? AND submission_id=?", sessionId, timeoutId))?.status));
-		assert.ok(Date.now() - startedWaiting < 70_000, "unanswered approval stops this turn instead of consuming its full run budget");
+		await waitFor(async () => ["succeeded", "cancelled", "failed"].includes((await query("SELECT status FROM conversation_submissions WHERE session_id=? AND submission_id=?", sessionId, timeoutId))?.status));
+		assert.ok(Date.now() - startedWaiting < 70_000, "an unanswered approval is denied at its deadline instead of blocking the turn indefinitely");
 		assert.equal((await query("SELECT state FROM security_approval_requests WHERE id=?", pending.event.requestId)).state, "expired");
 		assert.equal(await readFile(join(isolated, ".zshrc"), "utf8"), "system configuration fixture", "expired approval does not mutate the protected fixture");
 		assert.equal((await app("jev_respond_confirmation", { sessionId, requestId: pending.event.requestId, approved: true })).data.accepted, false, "late decisions cannot revive expired operations");

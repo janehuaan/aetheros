@@ -1,5 +1,27 @@
 # AetherOS 变更日志（历史记录）
 
+## 交互首字延迟：隔离扩展改为跨轮复用（2026-12-09）
+
+用户反馈「消息发出十几秒才见到第一个字」。`~/.aether/traces/turn-audit.jsonl` 显示延迟不在模型侧：
+
+| 阶段 | 22:14 那轮 | 22:31 那轮 |
+|---|---|---|
+| submit → pre-turn | 45 ms | 45 ms |
+| host prepare（含 MCP 连接） | 1607 ms | 1455 ms |
+| **host → worker `ready`（未进模型）** | **16005 ms** | **16072 ms** |
+| provider 首字节 TTFT | 7358 ms | 4674 ms |
+
+`ready` 的 16 秒全部花在 `loadIsolatedPiExtensions`：每个扩展 host 都要拉起一个 Electron/Node 子进程并建一个完整 Pi `AgentSession` 才能回答 `list_tools`。`action_authorizations` 里 22:14:49 那批记录是 4 个扩展并发 12.0/12.9/13.0 s，`pi-mcp-adapter` 更是打满 15 s 的 init 超时。而 `pi-worker-entry.ts` 只要 `hasIsolatedExtensions` 就在回合结束时丢掉整个 worker，于是**每条消息都重付这 13–16 s**，warm session 永远命中不了（审计里 `warmHit:false`、`warmSessions:0`），provider 前缀缓存也一起失效（首调用 `cacheRead:0`）。
+
+改动四处：
+
+- `extension-host.ts`：按「路径 + mtime」缓存已初始化的 host（LRU 8、空闲 TTL 15 min，`AETHER_PI_EXTENSION_HOST_TTL_MS` 可调），后续 `loadIsolatedPiExtensions` 只重发 `list_tools`/授权，不再重启进程；文件改动即换新 host，避免旧工具集残留。`dispose()` 不再杀缓存 host，新增 `disposeIsolatedPiExtensionHosts()` 供 worker 退出/关闭时统一回收。
+- `pi-worker-entry.ts`：有隔离扩展时不再把整个 worker 判死，改为「丢弃 Pi session、保留进程」；下一条消息在同进程内重建 session（`next_turn` 带全量 history/tools 时才会重建）。授权闭包仍按新 mandate 重新生成，权限语义不变。
+- `pi-worker-host.ts` / `pi-worker-protocol.ts`：`turn_completed` 增加 `sessionReusable`，warm 条目据此决定下一次 `next_turn` 只发增量还是发全量；host 审计新增 `sessionReused`。同时补一处真 bug：worker 子进程的 approval 请求在调用方没传 `requestToolApproval` 时**一律被拒**，与 in-process 路径不一致，导致这类会话里扩展永远加载不了——现在回落到策略引擎（bypass/已记住的授权）判定。
+- `pi.ts`：交互轮给扩展初始化一个预算（默认 8 s，`AETHER_PI_EXTENSION_BUDGET_MS` 可调）；超预算的扩展本轮跳过并带走退避冷却（5 → 10 → 20 → 40 → 60 min），不再每 5 分钟卡用户一次 15 s。
+
+验证：新增 3 个回归测试（host 进程 PID 跨 session 不变 / warm worker 在隔离扩展下仍保持 warm 且扩展进程只初始化一次 / 超预算扩展被跳过），daemon 全量 `120 files / 318 tests` 通过；`yarn typecheck` 通过。
+
 ## 主题暖色统一与死 CSS 清理（2026-11-23）
 
 迁移后的主题体系是「冷灰底 + 蓝 accent」单主题，但 surface 层残留大量暖色硬编码，同时还压着两层死代码。这一轮把三件事一起收了。

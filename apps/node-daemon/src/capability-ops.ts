@@ -1,15 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { assertNodeWritesEnabled, dataDir } from "./paths.js";
+import { execFileBounded } from "./bounded-io.js";
 import { SYSTEM_MEMORY_TOOL_INFO } from "./agent/system-tools.js";
 import { MACOS_TOOL_INFOS } from "./agent/macos-tools.js";
 import { describeMcpServers, mcpConfigPath } from "./mcp-config.js";
 
-const execFile = promisify(execFileCallback);
 const agentDir = join(dataDir, "agent");
 const skillsDir = join(agentDir, "skills");
 const extensionsDir = join(agentDir, "extensions");
@@ -1006,7 +1004,7 @@ export async function saveCustomMarketplaceRepos(repos: CustomMarketplaceRepoRec
 async function runNpm(args: string[]): Promise<void> {
 	await mkdir(npmDir, { recursive: true, mode: 0o700 });
 	try {
-		await execFile("npm", args, { cwd: npmDir, timeout: 5 * 60_000, maxBuffer: 8 * 1024 * 1024 });
+		await execFileBounded("npm", args, { cwd: npmDir, timeout: 5 * 60_000, maxBuffer: 8 * 1024 * 1024 });
 	} catch (error) {
 		const detail = error && typeof error === "object" && "stderr" in error ? String((error as { stderr?: unknown }).stderr ?? "").trim() : "";
 		throw new Error(`npm ${args[0]} failed${detail ? `: ${detail.slice(-2000)}` : `: ${error instanceof Error ? error.message : String(error)}`}`);
@@ -1015,7 +1013,7 @@ async function runNpm(args: string[]): Promise<void> {
 
 async function runGit(args: string[], cwd: string): Promise<void> {
 	try {
-		await execFile("git", args, {
+		await execFileBounded("git", args, {
 			cwd,
 			timeout: 5 * 60_000,
 			maxBuffer: 8 * 1024 * 1024,

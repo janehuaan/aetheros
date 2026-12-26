@@ -34,6 +34,37 @@ export function nextStreamingTextOffset(currentOffset: number, target: string, e
 	return nextOffset;
 }
 
+/**
+ * How much text to show this frame.
+ *
+ * Text is revealed at the model's own pace. The earlier implementation re-sliced toward the target
+ * on every animation frame at display refresh rate (60/120Hz) and capped the reveal at a few hundred
+ * characters per second. That delay and that cap are what made the output look like a typewriter
+ * rather than a model: the text arrived faster than it was allowed to appear, and the remainder was
+ * then spread over fractional-per-frame slices that reflowed the paragraph dozens of times a second.
+ *
+ * Nothing is withheld now. The only remaining job is to keep a burst that arrived in one tick from
+ * causing a separate reflow per chunk: within a frame the caller hands over the whole string, and a
+ * frame is the smallest interval a screen can show anyway.
+ */
+export function nextRevealOffset(currentOffset: number, target: string): number {
+	if (currentOffset >= target.length) return target.length;
+	let nextOffset = target.length;
+	// Never expose half of a surrogate pair when the slice falls inside one.
+	if (nextOffset > 0 && nextOffset < target.length
+		&& isHighSurrogate(target.charCodeAt(nextOffset - 1))
+		&& isLowSurrogate(target.charCodeAt(nextOffset))) {
+		nextOffset -= 1;
+	}
+	return nextOffset;
+}
+
+/** Would showing this much text expose half of a surrogate pair? */
+export function isSafeRevealOffset(offset: number, target: string): boolean {
+	if (offset <= 0 || offset >= target.length) return true;
+	return !(isHighSurrogate(target.charCodeAt(offset - 1)) && isLowSurrogate(target.charCodeAt(offset)));
+}
+
 function isHighSurrogate(value: number): boolean {
 	return value >= 0xd800 && value <= 0xdbff;
 }

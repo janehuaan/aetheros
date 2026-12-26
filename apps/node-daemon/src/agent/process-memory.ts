@@ -1,8 +1,6 @@
-import { execFile as execFileCallback, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { promisify } from "node:util";
-
-const execFile = promisify(execFileCallback);
+import { execFileBounded } from "../bounded-io.js";
 
 export type ProcessMemoryEntry = { pid: number; parentPid: number; rssBytes: number };
 export type ProcessUsageEntry = ProcessMemoryEntry & { processGroupId: number | null; cpuSeconds: number };
@@ -116,20 +114,20 @@ export function sumProcessTreeRssBytes(rootPid: number, entries: ProcessMemoryEn
 async function readProcessMemoryTable(): Promise<ProcessMemoryEntry[]> {
 	if (process.platform === "win32") {
 		const script = "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize | ForEach-Object { '{0},{1},{2}' -f $_.ProcessId,$_.ParentProcessId,$_.WorkingSetSize }";
-		const { stdout } = await execFile("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { timeout: 5_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+		const { stdout } = await execFileBounded("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { timeout: 5_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
 		return parseProcessMemoryTable(stdout, 1);
 	}
-	const { stdout } = await execFile("ps", ["-axo", "pid=,ppid=,rss="], { timeout: 1_500, maxBuffer: 8 * 1024 * 1024 });
+	const { stdout } = await execFileBounded("ps", ["-axo", "pid=,ppid=,rss="], { timeout: 1_500, maxBuffer: 8 * 1024 * 1024 });
 	return parseProcessMemoryTable(stdout);
 }
 
 async function readProcessUsageTable(): Promise<ProcessUsageEntry[]> {
 	if (process.platform === "win32") {
 		const script = "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize,KernelModeTime,UserModeTime | ForEach-Object { '{0},{1},{2},{3},{4}' -f $_.ProcessId,$_.ParentProcessId,$_.WorkingSetSize,$_.KernelModeTime,$_.UserModeTime }";
-		const { stdout } = await execFile("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { timeout: 5_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+		const { stdout } = await execFileBounded("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { timeout: 5_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
 		return parseProcessUsageTable(stdout, 1);
 	}
-	const { stdout } = await execFile("ps", ["-axo", "pid=,ppid=,pgid=,rss=,time="], { timeout: 1_500, maxBuffer: 8 * 1024 * 1024 });
+	const { stdout } = await execFileBounded("ps", ["-axo", "pid=,ppid=,pgid=,rss=,time="], { timeout: 1_500, maxBuffer: 8 * 1024 * 1024 });
 	return parseProcessUsageTable(stdout);
 }
 
@@ -166,7 +164,7 @@ export async function readProcessRssBytes(pid: number): Promise<number | null> {
 		catch { return null; }
 	}
 	try {
-		const { stdout } = await execFile("ps", ["-o", "rss=", "-p", String(pid)], { timeout: 1_000, maxBuffer: 1024 });
+		const { stdout } = await execFileBounded("ps", ["-o", "rss=", "-p", String(pid)], { timeout: 1_000, maxBuffer: 1024 });
 		const kibibytes = Number(stdout.trim());
 		return Number.isFinite(kibibytes) && kibibytes >= 0 ? kibibytes * 1024 : null;
 	} catch { return null; }

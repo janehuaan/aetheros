@@ -1,0 +1,144 @@
+/* ==========================================================================
+   AetherOS — Soft Ambient surface ("fog")
+
+   A material layered on top of the light palette, enabled by
+   <html data-surface="fog">. Three quiet layers:
+
+     1. Environment — low-saturation pastel canvas with faint contour
+        lines, painted on <html> so translucent surfaces have something
+        real to blur.
+     2. Floating shell — translucent white surfaces via the palette
+        variables below; `--bg`/`--bg-elevated` become frosted glass.
+     3. Interior cards get only low-contrast separation: materials stay
+        on the big containers (shell, sidebar, header, composer,
+        dialogs), never one glass box nested inside another.
+
+   The native side of the material (macOS vibrancy / Windows acrylic)
+   is toggled by the electron main process through the flavor field of
+   `set_native_theme`; this file is the renderer half.
+
+   Scope guards: island/pet windows carry .island-mode, the mobile
+   shell carries .no-splash — both are excluded so the fog only ever
+   dresses the main desktop window.
+   ========================================================================== */
+
+:root[data-theme="light"][data-surface="fog"]:not(.island-mode):not(.no-splash) {
+	color-scheme: light;
+
+	/* Environment canvas (painted on <html>, see below). */
+	--fog-canvas-top: rgba(255, 255, 255, 0.9);
+	--fog-canvas-mint: rgba(163, 214, 202, 0.5);
+	--fog-canvas-lilac: rgba(222, 208, 236, 0.42);
+	--fog-canvas-blush: rgba(250, 214, 230, 0.35);
+
+	/* Frosted palette: translucent whites replace the opaque greys.
+	   Two density tiers only — shell (bg) and elevated (cards/dialogs). */
+	--bg: rgba(255, 255, 255, 0.55);
+	--bg-sidebar: rgba(255, 255, 255, 0.34);
+	--bg-elevated: rgba(255, 255, 255, 0.68);
+	--bg-muted: rgba(255, 255, 255, 0.42);
+	--bg-subtle: rgba(255, 255, 255, 0.3);
+	--bg-hover: rgba(255, 255, 255, 0.4);
+	--bg-active: rgba(255, 255, 255, 0.52);
+
+	/* Edge light instead of grey hairlines. */
+	--border: rgba(255, 255, 255, 0.66);
+	--border-subtle: rgba(255, 255, 255, 0.42);
+	--border-strong: rgba(255, 255, 255, 0.82);
+
+	/* Blue-grey ink, a shade deeper than the plain light theme so text
+	   keeps its edge on the mist. Never pure black. */
+	--text: #16202b;
+	--text-secondary: #3d4c5c;
+	--text-muted: #5d6d7e;
+	--text-tertiary: #5d6d7e;
+	--text-faint: #8091a1;
+
+	/* Diffuse environment shadows; blue-tinted, low alpha, large radius. */
+	--shadow: 0 20px 50px rgba(65, 91, 110, 0.12), 0 2px 8px rgba(65, 91, 110, 0.05);
+	--shadow-soft: 0 2px 10px rgba(50, 75, 95, 0.06);
+	--sheet-shadow: 0 8px 28px rgba(65, 91, 110, 0.1), 0 0 0 1px rgba(255, 255, 255, 0.5);
+
+	--glass-bg: rgba(255, 255, 255, 0.55);
+	--glass-bg-subtle: rgba(255, 255, 255, 0.35);
+	--glass-bg-elevated: rgba(255, 255, 255, 0.76);
+	--glass-border: rgba(255, 255, 255, 0.66);
+	--glass-border-subtle: rgba(255, 255, 255, 0.45);
+
+	/* Material strengths. Elements opt in per surface tier; the reduced
+	   transparency media query flattens all three to none. */
+	--fog-material: blur(26px) saturate(130%);
+	--fog-material-soft: blur(16px) saturate(120%);
+	--fog-material-heavy: blur(34px) saturate(140%);
+}
+
+/* ── 1. Environment canvas ──
+   Lives on <html> only; body and #root go transparent so the pastel
+   gradient, contour lines and every translucent surface above them
+   read as one continuous atmosphere. */
+html[data-theme="light"][data-surface="fog"]:not(.island-mode):not(.no-splash) {
+	background:
+		url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='520' height='400' viewBox='0 0 520 400'%3E%3Cg fill='none' stroke='%23587a92' stroke-width='1'%3E%3Cpath stroke-opacity='0.07' d='M-20 90C90 40 190 140 300 95S480 30 560 70'/%3E%3Cpath stroke-opacity='0.05' d='M-20 210C110 160 210 260 330 215S500 150 560 190'/%3E%3Cpath stroke-opacity='0.06' d='M-20 330C100 280 230 380 350 330S500 270 560 305'/%3E%3Cpath stroke-opacity='0.04' d='M-20 30C130 -20 260 80 390 35S540 -15 560 10'/%3E%3C/g%3E%3C/svg%3E") repeat 0 0 / 520px 400px,
+		radial-gradient(ellipse 55% 42% at 18% 12%, var(--fog-canvas-top), transparent 62%),
+		radial-gradient(ellipse 50% 40% at 86% 80%, var(--fog-canvas-mint), transparent 58%),
+		radial-gradient(ellipse 42% 36% at 80% 10%, var(--fog-canvas-lilac), transparent 55%),
+		radial-gradient(ellipse 46% 40% at 8% 86%, var(--fog-canvas-blush), transparent 55%),
+		linear-gradient(135deg, #dcebf5 0%, #e9f2f7 46%, #ddefe9 100%) !important;
+}
+
+html[data-surface="fog"] body:not(.island-mode):not(.no-splash),
+html[data-surface="fog"] #root:not(.island-mode):not(.no-splash) {
+	background: transparent !important;
+}
+
+/* ── 3. Materials on the floating containers only ──
+   backdrop-filter blurs whatever is behind each surface — the canvas,
+   and content scrolling underneath the chrome. Interior cards do NOT
+   get blur; they separate with the translucent palette above. */
+
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .app-rail,
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .conversation-sidebar,
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .context-panel,
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .reference-main-header,
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .settings-header {
+	-webkit-backdrop-filter: var(--fog-material-soft);
+	backdrop-filter: var(--fog-material-soft);
+}
+
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .reference-composer {
+	-webkit-backdrop-filter: var(--fog-material);
+	backdrop-filter: var(--fog-material);
+}
+
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .dialog,
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .ui-popover-content,
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .ui-select-content,
+html[data-surface="fog"]:not(.island-mode):not(.no-splash) .reference-slash-menu {
+	-webkit-backdrop-filter: var(--fog-material-heavy);
+	backdrop-filter: var(--fog-material-heavy);
+}
+
+/* ── Fallbacks ──
+   No backdrop-filter support: raise the alphas so surfaces stay legible
+   as soft solids instead of washing out. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+	:root[data-theme="light"][data-surface="fog"]:not(.island-mode):not(.no-splash) {
+		--bg: rgba(255, 255, 255, 0.88);
+		--bg-sidebar: rgba(240, 245, 248, 0.86);
+		--bg-elevated: rgba(255, 255, 255, 0.95);
+		--bg-muted: rgba(240, 245, 248, 0.9);
+	}
+}
+
+/* Users who ask the OS for less transparency get soft solids too. */
+@media (prefers-reduced-transparency: reduce) {
+	:root[data-theme="light"][data-surface="fog"]:not(.island-mode):not(.no-splash) {
+		--bg: rgba(255, 255, 255, 0.94);
+		--bg-sidebar: rgba(240, 245, 248, 0.94);
+		--bg-elevated: #ffffff;
+		--bg-muted: rgba(240, 245, 248, 0.92);
+		--fog-material: none;
+		--fog-material-soft: none;
+		--fog-material-heavy: none;
+	}
+}

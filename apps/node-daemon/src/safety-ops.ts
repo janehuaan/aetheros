@@ -13,10 +13,12 @@ import { getDaemonEpoch } from "./database.js";
  * system prompt is ~50k tokens, so a normal day burned the whole pool in three turns and every
  * later prompt failed with "Personal token budget exhausted". The defaults are raised, and the
  * caps can be overridden without a rebuild through `~/.aether/agent/token_budget.json`
- * (`{ "personal": 5000000, "execution": 5000000 }`) or the AETHER_TOKEN_BUDGET_* env vars.
+ * (`{ "personal": 500000000, "execution": 500000000 }`) or the AETHER_TOKEN_BUDGET_* env vars.
+ * A long project easily spends hundreds of millions, so the cap is a runaway guard, not a plan:
+ * the safety kill switch, not the daily number, is what stops a bad run.
  */
-const DEFAULT_PERSONAL_LIMIT = 5_000_000;
-const DEFAULT_EXECUTION_LIMIT = 5_000_000;
+const DEFAULT_PERSONAL_LIMIT = 500_000_000;
+const DEFAULT_EXECUTION_LIMIT = 500_000_000;
 const personalRunReservation = 2_000_000;
 const budgetSettingsPath = join(dataDir, "agent", "token_budget.json");
 let limitCache: { at: number; personal: number; execution: number } | undefined;
@@ -72,6 +74,15 @@ const maxCommandOutputBytes = 4 * 1024 * 1024;
  * and lets a roster actually make progress in parallel.
  */
 const maxPiWorkerTrees = clampWorkerTrees(Number(process.env.AETHER_MAX_PI_WORKERS ?? 6));
+/**
+ * Slots that only interactive turns may use, on top of the shared pool.
+ *
+ * Before interactive turns moved into the worker, a full pool only delayed autonomous work. Now a
+ * six-lane swarm would make the user's next message fail outright with "memory budget is full",
+ * which is a worse experience than the in-process path it replaced. Reserving two slots keeps a
+ * reply possible while still capping the total number of process trees.
+ */
+const interactiveWorkerReserve = Math.max(0, Math.min(4, Number(process.env.AETHER_PI_INTERACTIVE_RESERVE ?? 2) || 0));
 const piWorkerTreeRssLimitMiB = 2048;
 function clampWorkerTrees(value: number): number {
 	if (!Number.isFinite(value) || value < 1) return 1;
@@ -240,9 +251,10 @@ export function isPiWorkerCapacityError(error: unknown): boolean {
 	return Boolean(error && typeof error === "object" && (error as { code?: unknown }).code === "pi_worker_capacity");
 }
 
-export function reservePiWorkerTree(): { ok: true; release(): void } | { ok: false; reason: string; saturated?: true } {
+export function reservePiWorkerTree(priority: "interactive" | "background" = "background"): { ok: true; release(): void } | { ok: false; reason: string; saturated?: true } {
 	if (globalKillSwitch) return { ok: false, reason: "Global kill switch is enabled; Pi worker execution is stopped." };
-	if (activePiWorkerTrees >= maxPiWorkerTrees) return { ok: false, saturated: true, reason: `Pi worker memory budget is full (${maxPiWorkerTrees} active process trees × ${piWorkerTreeRssLimitMiB} MiB). Wait for a running turn to finish.` };
+	const limit = priority === "interactive" ? maxPiWorkerTrees + interactiveWorkerReserve : maxPiWorkerTrees;
+	if (activePiWorkerTrees >= limit) return { ok: false, saturated: true, reason: `Pi worker memory budget is full (${limit} active process trees × ${piWorkerTreeRssLimitMiB} MiB). Wait for a running turn to finish.` };
 	activePiWorkerTrees += 1;
 	let released = false;
 	return { ok: true, release() { if (released) return; released = true; activePiWorkerTrees = Math.max(0, activePiWorkerTrees - 1); } };

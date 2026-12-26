@@ -3,7 +3,7 @@ import { mkdir, readFile, readdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { getDaemonEpoch } from "./database.js";
 import { assertNodeWritesEnabled, dataDir, databasePath } from "./paths.js";
 import { claimTaskResume, claimTaskRun, createStepRun, enqueueTicketTaskRuntimeRun, ensureTicketTaskRuntime, finishStepRun, finishTicketTaskRuntime, getTask as getTaskRuntime, getTaskStepCheckpointLineage, ticketRuntimeTaskId } from "./task-ops.js";
@@ -260,6 +260,19 @@ function autoTestCommand(cwd: string): string | undefined {
 }
 function excerpt(text: string): string { return text.length <= 24000 ? text : `${text.slice(0, 12000)}\n… omitted …\n${text.slice(-12000)}`; }
 
+/** Install the repo's dependencies into a fresh worktree so the turn does not
+ *  spend its budget on environment setup. Best-effort: a failed install leaves
+ *  the turn to install lazily rather than blocking the dispatch. */
+async function installWorktreeDeps(worktreePath: string): Promise<void> {
+	try {
+		const pkg = JSON.parse(requireGit(worktreePath, ["show", "HEAD:package.json"])) as { packageManager?: string };
+		if (pkg.packageManager === "yarn@1" || existsSync(join(worktreePath, "yarn.lock"))) {
+			const result = git(worktreePath, ["yarn", "install", "--frozen-lockfile", "--silent"], 300_000);
+			if (result.ok) return;
+		}
+	} catch { /* fall through to lazy install in the turn */ }
+}
+
 export async function startAutoPilot(input: Record<string, unknown>): Promise<AutoPilotTask> {
 	assertNodeWritesEnabled();
 	const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
@@ -278,12 +291,19 @@ export async function startAutoPilot(input: Record<string, unknown>): Promise<Au
 		return existing;
 	}
 	const branch = `aether-autopilot/${taskId}`;
-	const worktreePath = join(worktreeDir, taskId);
 	await mkdir(worktreeDir, { recursive: true, mode: 0o700 });
 	if (git(repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok) throw new Error(`Auto-Pilot branch already exists: ${branch}`);
 	const now = new Date().toISOString();
+	// Pre-provision the worktree OUTSIDE the turn budget: creating it and
+	// installing dependencies inside runAutoPilot ate the whole turn (an
+	// observed run spent 900s in setup with only 4 tool calls done).
+	const worktreePath = join(worktreeDir, taskId);
+	await mkdir(worktreeDir, { recursive: true, mode: 0o700 });
+	const created = git(repoRoot, ["worktree", "add", "-b", `aether-autopilot/${taskId}`, worktreePath, baseBranch], 60_000);
+	if (!created.ok) throw new Error(`Unable to create isolated Git worktree: ${created.stderr.trim()}`);
+	await installWorktreeDeps(worktreePath);
 	const task: AutoPilotTask = {
-		taskId, cwd: repoRoot, prompt, worktreePath, branch, baseBranch, status: "queued", currentIteration: 0, worktreeReady: false,
+		taskId, cwd: repoRoot, prompt, worktreePath, branch: `aether-autopilot/${taskId}`, baseBranch, status: "queued", currentIteration: 0, worktreeReady: true,
 		profileId: profile.id, maxIterations: resolveWorkerIterationLimit(input.maxIterations, profile), totalTokensUsed: 0, totalToolCalls: 0,
 		maxTotalTokens: profile.maxTotalTokens, maxTotalToolCalls: profile.maxTotalToolCalls, deadlineAt: new Date(Date.now() + profile.maxDurationMs).toISOString(), queueLane: "normal", steps: [
 			{ id: "plan", name: "Planning", status: "pending" },

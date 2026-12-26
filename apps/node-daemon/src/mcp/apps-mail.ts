@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { appAccessToken } from "../app-auth.js";
+import { fetchBounded } from "../bounded-io.js";
 
 /**
  * Mail tools for OAuth-authorized apps (Gmail REST + Microsoft Graph). Runs as a stdio
@@ -28,7 +29,7 @@ async function authToken(): Promise<string> {
 
 async function api<T>(url: string, init: RequestInit = {}): Promise<T> {
 	const token = await authToken();
-	const response = await fetch(url, {
+	const response = await fetchBounded(url, {
 		...init,
 		headers: {
 			Authorization: `Bearer ${token}`,
@@ -36,7 +37,7 @@ async function api<T>(url: string, init: RequestInit = {}): Promise<T> {
 			...(init.body ? { "Content-Type": "application/json" } : {}),
 			...(init.headers ?? {}),
 		},
-	});
+	}, 30_000);
 	const text = await response.text();
 	const payload = text ? JSON.parse(text) as unknown : {};
 	if (!response.ok) {

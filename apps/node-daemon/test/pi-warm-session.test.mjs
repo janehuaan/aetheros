@@ -12,13 +12,11 @@ test("warm interactive Pi sessions reuse the live AgentSession across turns, rot
 	await Promise.all([mkdir(join(dataDir, "agent"), { recursive: true }), mkdir(workspace, { recursive: true })]);
 	const prevDir = process.env.AETHER_DIR;
 	const prevWarm = process.env.AETHER_PI_WARM_SESSIONS;
-	// This test pins the worker path's warm-session reuse. Interactive turns now run in the daemon
-	// process by default (the worker round trip cost ~4.3s of first-token latency), so the escape
-	// hatch is what keeps this mechanism under test.
-	const prevInteractiveWorker = process.env.AETHER_PI_INTERACTIVE_WORKER;
+	// Interactive turns run in the worker by default; this test pins that the warm pool actually
+	// reuses the process and its Pi session across turns. `AETHER_PI_WARM_SESSIONS=1` stands in for
+	// `enablePiWorkerPool()`, which a real daemon calls at startup and this test never boots.
 	process.env.AETHER_DIR = dataDir;
 	process.env.AETHER_PI_WARM_SESSIONS = "1";
-	process.env.AETHER_PI_INTERACTIVE_WORKER = "1";
 
 	let calls = 0;
 	let failNext = false;
@@ -133,8 +131,6 @@ test("warm interactive Pi sessions reuse the live AgentSession across turns, rot
 		else process.env.AETHER_DIR = prevDir;
 		if (prevWarm === undefined) delete process.env.AETHER_PI_WARM_SESSIONS;
 		else process.env.AETHER_PI_WARM_SESSIONS = prevWarm;
-		if (prevInteractiveWorker === undefined) delete process.env.AETHER_PI_INTERACTIVE_WORKER;
-		else process.env.AETHER_PI_INTERACTIVE_WORKER = prevInteractiveWorker;
 		await rm(isolated, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	}
 }, 30_000);

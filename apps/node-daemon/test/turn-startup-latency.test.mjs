@@ -126,6 +126,10 @@ test("in-process interactive turns reuse the warm AgentSession across turns and 
 	const { createServer } = await import("node:http");
 	const isolated = await mkdtemp(join(tmpdir(), "aether-inproc-warm-test-"));
 	const workspace = join(isolated, "workspace");
+	const prevInteractiveWorker = process.env.AETHER_PI_INTERACTIVE_WORKER;
+	// This pins the *in-process* warm AgentSession, which is now the opt-out path: interactive turns
+	// run in the worker by default. The worker's own warm pool is covered by pi-warm-session.test.mjs.
+	process.env.AETHER_PI_INTERACTIVE_WORKER = "0";
 	process.env.AETHER_DIR = join(isolated, "data");
 	await mkdir(workspace, { recursive: true });
 	let requestCount = 0;
@@ -218,6 +222,8 @@ test("in-process interactive turns reuse the warm AgentSession across turns and 
 		server.closeAllConnections?.();
 		await new Promise((r) => server.close(r));
 		delete process.env.AETHER_DIR;
+		if (prevInteractiveWorker === undefined) delete process.env.AETHER_PI_INTERACTIVE_WORKER;
+		else process.env.AETHER_PI_INTERACTIVE_WORKER = prevInteractiveWorker;
 		await rm(isolated, { recursive: true, force: true });
 	}
 }, 25_000);

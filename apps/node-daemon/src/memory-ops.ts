@@ -1,3 +1,12 @@
+
+/**
+ * How similar two session focuses must be to count as the same recurring task.
+ *
+ * `textSimilarity` is character-bigram overlap (Jaccard), not an embedding distance: 0.42 here means
+ * "shares about two fifths of its bigrams", which is a much looser bar than the same number would be
+ * as a cosine score. Do not unify the two constants — they are different units.
+ */
+const RECURRENCE_BIGRAM_SIMILARITY = 0.42;
 import { rankMemoryCandidates, type MemoryCandidate } from "./memory-ranking.js";
 import { recordMemoryRevision, canReadMemory, setMemoryAccess, listMemoryRevisions, normalizeMemoryAttribution, type MemoryAttribution } from "./memory-governance.js";
 import { queryMemoryGraph, textSimilarity, touchRecalledMemories } from "./mem-engine.js";
@@ -86,6 +95,7 @@ export function restoreMemoryRevision(memoryId: string, revisionId: string, cwd:
 		const version=createHash("sha256").update(current.scope==="user" ? current.value : `${current.key}\n${current.value}${current.body ? `\n${current.body}` : ""}`).digest("hex");
 		if(version!==expectedVersion) throw new Error("Memory changed. Reload its history before restoring.");
 		recordMemoryRevision(db,{...current,revisionNumber:current.revisionNumber,attribution,confidence:current.confidence??undefined});
+		pruneMemoryRevisions(db, memoryId);
 		const now=new Date().toISOString();
 		const meta=normalizeMemoryAttribution(attribution);
 		if(current.scope==="user") db.prepare("UPDATE personal_memories SET content=?,updated_at=?,revision_number=?,attribution_type='rollback',attribution_scope=?,attribution_scope_id=?,evidence_json=?,confidence=COALESCE(?,confidence) WHERE id=?").run(revision.value,now,current.revisionNumber+1,meta.scope,meta.scopeId,meta.evidenceJson,revision.confidence,memoryId);
@@ -145,6 +155,69 @@ function extractCleanDigestDecisions(answer: string, maxLines = 3): string[] {
 	return [...new Set(lines)].slice(0, maxLines);
 }
 
+/** Revision retention per memory: newest N kept, older pruned on write. */
+const MEMORY_REVISIONS_KEEP = 20;
+
+function pruneMemoryRevisions(db: DatabaseSync, memoryId: string): void {
+	db.prepare(`DELETE FROM memory_revisions
+		WHERE memory_id = ? AND id NOT IN (
+			SELECT id FROM memory_revisions WHERE memory_id = ?
+			ORDER BY recorded_at DESC, revision_number DESC
+			LIMIT ${MEMORY_REVISIONS_KEEP}
+		)`).run(memoryId, memoryId);
+}
+
+/** FTS 粗筛候选：memory_fts 支持 fts5 内容列或 term 倒排表两种形态；表缺失/无命中/异常时返回 undefined 走原 JS 扫描。 */
+function memoryFtsCandidates(db: DatabaseSync, terms: string[]): { entries: Set<string>; personal: Set<string> } | undefined {
+	try {
+		if (!db.prepare(`SELECT name FROM sqlite_master WHERE name = 'memory_fts'`).get()) return undefined;
+		const columns = (db.prepare(`PRAGMA table_info(memory_fts)`).all() as Array<{ name: string }>).map((column) => column.name);
+		const likeTerms = terms.map((term) => `%${term.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`);
+		const rows = columns.includes("term")
+			? db.prepare(`SELECT DISTINCT memory_id AS id, kind FROM memory_fts WHERE term IN (${terms.map(() => "?").join(",")}) LIMIT 2000`)
+					.all(...terms)
+				// LIKE 子串粗筛而非 token 级 MATCH：rankMemoryCandidates 按 includes 契约命中长 token 内的子串（如无分隔符拼接词）。
+			: db.prepare(`SELECT memory_id AS id, kind FROM memory_fts WHERE ${likeTerms.map(() => "content LIKE ? ESCAPE '\\'").join(" OR ")} LIMIT 2000`)
+					.all(...likeTerms);
+		if (!Array.isArray(rows) || rows.length === 0) return undefined;
+		const candidates = { entries: new Set<string>(), personal: new Set<string>() };
+		for (const row of rows as Array<{ id?: unknown; kind?: unknown }>) {
+			if (typeof row.id !== "string" || !row.id) continue;
+			if (row.kind === "personal") candidates.personal.add(row.id);
+			else candidates.entries.add(row.id);
+		}
+		return candidates.entries.size + candidates.personal.size > 0 ? candidates : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function fetchEntriesByIds(db: DatabaseSync, crossWorkspace: boolean, cwd: string, ids: string[]) {
+	if (ids.length === 0) return [];
+	const scopeFilter = crossWorkspace ? "" : ` AND ((cwd = ? AND scope = 'project') OR scope = 'global')`;
+	return db.prepare(
+		`SELECT id, cwd AS entryCwd, scope, entry_type AS type, key, value, body, updated_at AS updatedAt
+			FROM memory_entries WHERE id IN (${ids.map(() => "?").join(",")})${scopeFilter}`,
+	).all(...ids, ...(crossWorkspace ? [] : [cwd])) as Array<{
+		id: string;
+		entryCwd: string;
+		scope: string;
+		type: string;
+		key: string;
+		value: string;
+		body: string | null;
+		updatedAt: string;
+	}>;
+}
+
+function fetchPersonalRows(db: DatabaseSync, ids: string[]) {
+	if (ids.length === 0) return [];
+	return db.prepare(
+		`SELECT id, category, content, confidence, importance, tags, updated_at AS updatedAt
+			FROM personal_memories WHERE id IN (${ids.map(() => "?").join(",")}) AND (expires_at IS NULL OR expires_at > ?)`,
+	).all(...ids, new Date().toISOString()) as Array<{ id: string; category: string; content: string; confidence: number; importance: number; tags: string; updatedAt: string }>;
+}
+
 /** Retrieve bounded references from the independent memory domain for one agent turn. */
 export function selectContextMemories(
 	cwd: string,
@@ -158,11 +231,12 @@ export function selectContextMemories(
 	const crossWorkspace = options.crossWorkspace === true;
 	const db = openDatabase(true);
 	try {
-		const entries = (crossWorkspace
-			? db.prepare(`SELECT id, cwd AS entryCwd, scope, entry_type AS type, key, value, body, updated_at AS updatedAt
-				FROM memory_entries`).all()
-			: db.prepare(`SELECT id, cwd AS entryCwd, scope, entry_type AS type, key, value, body, updated_at AS updatedAt
-				FROM memory_entries WHERE (cwd = ? AND scope = 'project') OR scope = 'global'`).all(cwd)) as Array<{
+		const fts = memoryFtsCandidates(db, terms);
+		const entries = fts
+			? fetchEntriesByIds(db, crossWorkspace, cwd, [...fts.entries])
+			: (crossWorkspace
+				? db.prepare(`SELECT id, cwd AS entryCwd, scope, entry_type AS type, key, value, body, updated_at AS updatedAt FROM memory_entries`).all()
+				: db.prepare(`SELECT id, cwd AS entryCwd, scope, entry_type AS type, key, value, body, updated_at AS updatedAt FROM memory_entries WHERE (cwd = ? AND scope = 'project') OR scope = 'global'`).all(cwd)) as Array<{
 					id: string;
 					entryCwd: string;
 					scope: string;
@@ -172,9 +246,10 @@ export function selectContextMemories(
 					body: string | null;
 					updatedAt: string;
 				}>;
-		const personal = db.prepare(`SELECT id, category, content, confidence, importance, tags, updated_at AS updatedAt
-			FROM personal_memories WHERE expires_at IS NULL OR expires_at > ?`)
-			.all(new Date().toISOString()) as Array<{ id: string; category: string; content: string; confidence: number; importance: number; tags: string; updatedAt: string }>;
+		const personal = fts
+			? fetchPersonalRows(db, [...fts.personal])
+			: db.prepare(`SELECT id, category, content, confidence, importance, tags, updated_at AS updatedAt FROM personal_memories WHERE expires_at IS NULL OR expires_at > ?`)
+				.all(new Date().toISOString()) as Array<{ id: string; category: string; content: string; confidence: number; importance: number; tags: string; updatedAt: string }>;
 		const ranked: MemoryCandidate<ContextMemoryRecord>[] = [];
 		for (const entry of entries) {
 			if (!canReadMemory(db, entry.id, agentId)) continue;
@@ -222,6 +297,7 @@ export function selectContextMemories(
 			const graph = queryMemoryGraph(query, 6, agentId);
 			if (graph.linkedMemoryIds.length > 0) {
 				const personalById = new Map(personal.map((item) => [item.id, item]));
+			if (fts) for (const row of fetchPersonalRows(db, graph.linkedMemoryIds)) personalById.set(row.id, row);
 				for (const memId of graph.linkedMemoryIds) {
 					if (selected.length >= boundedLimit) break;
 					if (selectedIds.has(memId)) continue;
@@ -244,8 +320,7 @@ export function selectContextMemories(
 			}
 		}
 
-		const recalledPersonalIds = selected.filter((item) => item.source === "personal_memory").map((item) => item.id);
-		if (recalledPersonalIds.length > 0) touchRecalledMemories(recalledPersonalIds);
+		touchRecalledMemories(selected.map((item) => item.id));
 		return selected;
 	} finally { db.close(); }
 }
@@ -271,6 +346,7 @@ export function recallContextMemory(
 	const db = openDatabase(true);
 	try {
 		if (!canReadMemory(db,referenceId,agentId)) return undefined;
+		touchRecalledMemories([referenceId]);
 		let content: string | undefined;
 		if (selected.source === "project_memory") {
 			const row = (allowCrossWorkspace
@@ -558,7 +634,46 @@ async function reconcileRolloutSummaries(): Promise<void> {
 	}
 }
 
-/** Prune expired personal memories; writes already retain revisions on replacement. */
+/** Prune expired memories: personal rows always, plus memory_entries once the expires_at column exists. */
+const HANDBOOK_TITLE = "# AetherOS 长期记忆手册";
+const DAEMON_SECTION_MARK = /^<!--\s*daemon-section:([\w-]+):(start|end)\s*-->$/;
+
+function daemonSection(name: string, content: string): string {
+	return `<!-- daemon-section:${name}:start -->\n${content}\n<!-- daemon-section:${name}:end -->`;
+}
+
+/** Rebuild daemon-owned handbook sections in place; unmarked (user-authored) content survives verbatim. */
+function preservedHandbookContent(previous: string, daemonContent: string): string {
+	if (!previous.trim()) return "";
+	const daemonLines = new Set(daemonContent.split("\n").map((line) => line.trim()).filter(Boolean));
+	const kept: string[] = [];
+	let inside = false;
+	for (const line of previous.split(/\r?\n/)) {
+		const mark = DAEMON_SECTION_MARK.exec(line.trim());
+		if (mark) {
+			inside = mark[2] === "start";
+			continue;
+		}
+		if (inside) continue;
+		const trimmed = line.trim();
+		if (trimmed === HANDBOOK_TITLE || daemonLines.has(trimmed)) continue;
+		kept.push(line);
+	}
+	return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+async function readPreviousHandbook(memoriesDir: string): Promise<string> {
+	for (const candidate of [join(memoriesDir, "MEMORY.md"), join(memoriesDir, "..", "agent", "HANDBOOK.md")]) {
+		try {
+			const text = await readFile(candidate, "utf8");
+			if (text.trim()) return text;
+		} catch {
+			// missing file
+		}
+	}
+	return "";
+}
+
 export function maintainMemory(cwd: string): {
 	project: { before: number; after: number; merged: number; pruned: number };
 	global: { before: number; after: number; merged: number; pruned: number };
@@ -569,25 +684,48 @@ export function maintainMemory(cwd: string): {
 		const count = (scope: string) => Number((db.prepare("SELECT COUNT(*) AS count FROM memory_entries WHERE (cwd = ? AND scope = ?) OR scope = ?").get(cwd, scope, scope === "global" ? "global" : "__none__") as { count: number }).count);
 		const project = count("project");
 		const global = count("global");
+		const now = new Date().toISOString();
+		const purge = (id: string) => {
+			db.prepare("DELETE FROM memory_vectors WHERE memory_id = ?").run(id);
+			db.prepare("DELETE FROM memory_access WHERE memory_id = ?").run(id);
+			db.prepare("DELETE FROM memory_revisions WHERE memory_id = ?").run(id);
+		};
 		let pruned = 0;
-		const expired = db.prepare("SELECT id FROM personal_memories WHERE expires_at IS NOT NULL AND expires_at <= ?").all(new Date().toISOString()) as Array<{id:string}>;
-		for (const row of expired) {
-			db.prepare("DELETE FROM memory_vectors WHERE memory_id=?").run(row.id);
-			db.prepare("DELETE FROM memory_access WHERE memory_id=?").run(row.id);
-			db.prepare("DELETE FROM memory_revisions WHERE memory_id=?").run(row.id);
-			db.prepare("DELETE FROM personal_memories WHERE id=?").run(row.id);
+		let prunedGlobal = 0;
+		const expiredPersonal = db.prepare("SELECT id FROM personal_memories WHERE expires_at IS NOT NULL AND expires_at <= ?").all(now) as Array<{ id: string }>;
+		for (const row of expiredPersonal) {
+			purge(row.id);
+			db.prepare("DELETE FROM personal_memories WHERE id = ?").run(row.id);
 			pruned += 1;
 		}
-		const countAfter = (scope: string) => Number((db.prepare("SELECT COUNT(*) AS count FROM memory_entries WHERE (cwd = ? AND scope = ?) OR scope = ?").get(cwd, scope, scope === "global" ? "global" : "__none__") as { count: number }).count);
-		const afterProject = countAfter("project");
-		const afterGlobal = countAfter("global");
+		const entryColumns = (db.prepare("PRAGMA table_info(memory_entries)").all() as Array<{ name: string }>).map((column) => column.name);
+		if (entryColumns.includes("expires_at")) {
+			const expiredEntries = db.prepare("SELECT id, scope FROM memory_entries WHERE expires_at IS NOT NULL AND expires_at <= ?").all(now) as Array<{ id: string; scope: string }>;
+			for (const row of expiredEntries) {
+				purge(row.id);
+				try {
+					db.prepare("UPDATE memory_edges SET valid_to = ?, updated_at = ? WHERE memory_id = ? AND valid_to IS NULL").run(now, now, row.id);
+				} catch {
+					/* graph table may not exist yet */
+				}
+				db.prepare("DELETE FROM memory_entries WHERE id = ?").run(row.id);
+				if (row.scope === "global") prunedGlobal += 1;
+				else pruned += 1;
+			}
+		}
+		const afterProject = count("project");
+		const afterGlobal = count("global");
 		db.exec("COMMIT");
 		return {
 			project: { before: project, after: afterProject, merged: 0, pruned },
-			global: { before: global, after: afterGlobal, merged: 0, pruned: 0 },
+			global: { before: global, after: afterGlobal, merged: 0, pruned: prunedGlobal },
 		};
-	} catch (error) { db.exec("ROLLBACK"); throw error; }
-	finally { db.close(); }
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
+	} finally {
+		db.close();
+	}
 }
 
 /** Read the consolidated memory handbook (MEMORY.md / HANDBOOK.md / KV) for context injection. */
@@ -636,16 +774,22 @@ export async function triggerMemoryConsolidation(
 		if (summaries.length >= 25) break;
 	}
 	const handbookSummaries = summaries.slice(0, 12);
-	const handbook = [
-		"# AetherOS 长期记忆手册",
-		"",
-		"## 最近会话沉淀",
-		...(handbookSummaries.length ? handbookSummaries.map((item) => `- [${item.date}] ${item.focus}`) : ["- 暂无可合并的会话摘要。"]),
-		"",
-		...handbookSummaries.slice(0, 8).flatMap((item) => item.decisions.length ? [`### ${item.date} · ${item.focus.slice(0, 36)}`, ...item.decisions.map((d) => `- ${d}`)] : []),
-		"",
-	].join("\n");
-	const summaryIndex = ["# AetherOS 记忆索引", "", `最近沉淀：${handbookSummaries.length} 条`, "", ...handbookSummaries.map((item) => `- [${item.date}] ${item.focus}`), ""].join("\n");
+		const daemonSections = [
+			"## 最近会话沉淀",
+			...(handbookSummaries.length ? handbookSummaries.map((item) => `- [${item.date}] ${item.focus}`) : ["- 暂无可合并的会话摘要。"]),
+			"",
+			...handbookSummaries.slice(0, 8).flatMap((item) => item.decisions.length ? [`### ${item.date} · ${item.focus.slice(0, 36)}`, ...item.decisions.map((d) => `- ${d}`)] : []),
+		].join("\n");
+		const preserved = preservedHandbookContent(await readPreviousHandbook(memories), daemonSections);
+		const handbook = [
+			HANDBOOK_TITLE,
+			"",
+			daemonSection("recent-sessions", daemonSections),
+			...(preserved ? ["", preserved] : []),
+			"",
+		].join("\n");
+
+const summaryIndex = ["# AetherOS 记忆索引", "", `最近沉淀：${handbookSummaries.length} 条`, "", ...handbookSummaries.map((item) => `- [${item.date}] ${item.focus}`), ""].join("\n");
 	await writeAtomic(join(memories, "MEMORY.md"), handbook);
 	await writeAtomic(join(memories, "memory_summary.md"), summaryIndex);
 	await writeAtomic(join(dataDir, "agent", "MEMORY.md"), summaryIndex);
@@ -667,7 +811,7 @@ export async function triggerMemoryConsolidation(
 		for (let i = 0; i < summaries.length; i += 1) {
 			const item = summaries[i]!;
 			const recurringPeers = summaries.filter(
-				(peer, j) => j !== i && textSimilarity(item.focus, peer.focus) >= 0.42,
+				(peer, j) => j !== i && textSimilarity(item.focus, peer.focus) >= RECURRENCE_BIGRAM_SIMILARITY,
 			);
 			if (recurringPeers.length === 0) continue;
 			const combinedDecisions = [...new Set([...item.decisions, ...recurringPeers.flatMap((p) => p.decisions)])].slice(0, 8);
@@ -900,7 +1044,10 @@ export function writeMemoryEntry(input: {
 		const previous = db.prepare("SELECT id,cwd,scope,key,value,body,updated_at AS updatedAt,revision_number AS revisionNumber FROM memory_entries WHERE cwd=? AND scope=? AND entry_type=? AND key=?")
 			.get(cwd, scope, type, key) as { id: string; cwd: string; scope: string; key: string; value: string; body: string | null; updatedAt: string; revisionNumber:number } | undefined;
 		const attribution=input.attribution??{type:"requirement_change",scope:"project",scopeId:cwd,evidence:["memory_entry_update"]};
-		if (previous && (previous.value !== value || previous.body !== (input.body ?? null))) recordMemoryRevision(db, {...previous,attribution});
+		if (previous && (previous.value !== value || previous.body !== (input.body ?? null))) {
+			recordMemoryRevision(db, {...previous,attribution});
+			pruneMemoryRevisions(db, previous.id);
+		}
 		const meta=normalizeMemoryAttribution(attribution);
 		db.prepare(`INSERT INTO memory_entries (id, cwd, scope, entry_type, key, value, body, created_at, updated_at,revision_number,attribution_type,attribution_scope,attribution_scope_id,evidence_json)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

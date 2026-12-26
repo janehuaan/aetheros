@@ -1,11 +1,12 @@
 import { readdir, readFile, rename, stat, writeFile, mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { dataDir } from "./paths.js";
+import { withDeadline } from "./bounded-io.js";
 
 const COOLDOWN_MS = 600_000;
 const MAX_FILE_BYTES = 1_500_000;
-const MAX_SESSIONS = 5;
-const GRID_STEPS = 40;
+const MAX_SESSIONS = 12;
+const GRID_STEPS = 80;
 const PARALLELISM = 4;
 
 type Failure = "ok" | "repairable" | "hard";
@@ -326,7 +327,7 @@ export function startJevDreamScheduler(options: {
 		if (running || options.isBlocked?.() || !options.isIdle()) return;
 		running = true;
 		try {
-			await triggerJevDreaming();
+			await withDeadline(triggerJevDreaming(), 5 * 60_000, "JEV dream");
 		} catch (error) {
 			console.error(`[jev-dreamer] background dream failed: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {

@@ -26,8 +26,25 @@ console.info = (...args) => console.error(...args);
 
 function denyAmbientNetwork(): void {
 	const denied = (): never => { throw new Error("Pi extension network access is disabled; use an OS Runtime capability instead"); };
-	Reflect.set(globalThis, "fetch", async () => denied());
-	Reflect.set(globalThis, "WebSocket", class { constructor() { denied(); } });
+	// Loopback stays reachable so extension bridges can call local services
+	// (e.g. the magpie gateway on 127.0.0.1) without opening the outside world.
+	const realFetch = globalThis.fetch;
+	const realWebSocket = globalThis.WebSocket;
+	const isLoopback = (raw: unknown): boolean => {
+		try { return /^(https?|wss?):\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/i.test(String(raw)); }
+		catch { return false; }
+	};
+	Reflect.set(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : String(input);
+		if (typeof realFetch === "function" && isLoopback(url)) return (realFetch as (u: string | URL | Request, i?: RequestInit) => Promise<Response>)(input, init);
+		return denied();
+	});
+	Reflect.set(globalThis, "WebSocket", class {
+		constructor(input: string | URL, protocols?: string | string[]) {
+			if (typeof realWebSocket === "function" && isLoopback(input)) return new realWebSocket(input, protocols);
+			denied();
+		}
+	});
 	for (const api of [http, https]) {
 		Reflect.set(api, "request", denied);
 		Reflect.set(api, "get", denied);

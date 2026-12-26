@@ -4,7 +4,7 @@ import { desktopCapabilities } from "../../../../../lib/platform";
 import { normalizeHttpProxy } from "../../../../../lib/frontend-fixes";
 import { Check } from "../../../../icons";
 import type { AppSettings } from "../../../../../lib/app-types";
-import { useTheme, type ThemeMode } from "../../../../../lib/theme-manager";
+import { useTheme, type ThemeMode, type SurfaceName } from "../../../../../lib/theme-manager";
 
 interface GeneralTabProps {
 	instanceId?: string;
@@ -26,7 +26,7 @@ function Toggle({ label, checked, disabled, onChange }: { label: string; checked
 }
 
 export const GeneralTab: FC<GeneralTabProps> = () => {
-	const { mode: themeMode, setMode: setThemeMode } = useTheme();
+	const { mode: themeMode, setMode: setThemeMode, surface: themeSurface, setSurface: setThemeSurface } = useTheme();
 	const [settings, setSettings] = useState<AppSettings>({});
 	const [loading, setLoading] = useState(false);
 	const [saving, setSaving] = useState(false);
@@ -105,6 +105,13 @@ export const GeneralTab: FC<GeneralTabProps> = () => {
 						<div className="segmented-pill-group" role="group" aria-label="显示模式">
 							{([{ id: "system", label: "跟随系统" }, { id: "light", label: "浅色" }, { id: "dark", label: "深色" }] as { id: ThemeMode; label: string }[]).map((item) =>
 								<button key={item.id} type="button" className={`segmented-pill-btn ${themeMode === item.id ? "active" : ""}`} aria-pressed={themeMode === item.id} onClick={() => setThemeMode(item.id)}>{item.label}</button>
+							)}
+						</div>
+					</SettingRow>
+					<SettingRow title="雾面材质" description="Soft Ambient：浅色模式下的柔和磨砂玻璃材质，低饱和环境渐变配合原生毛玻璃（macOS 灵动 vibrancy / Windows 亚克力）。仅影响主窗口外观。">
+						<div className="segmented-pill-group" role="group" aria-label="雾面材质">
+							{([{ id: "clear", label: "标准" }, { id: "fog", label: "雾面" }] as { id: SurfaceName; label: string }[]).map((item) =>
+								<button key={item.id} type="button" className={`segmented-pill-btn ${(themeSurface ?? "clear") === item.id ? "active" : ""}`} aria-pressed={(themeSurface ?? "clear") === item.id} onClick={() => setThemeSurface(item.id)}>{item.label}</button>
 							)}
 						</div>
 					</SettingRow>

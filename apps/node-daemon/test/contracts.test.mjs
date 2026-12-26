@@ -16,7 +16,7 @@ test("Zod contracts reject malformed admissions and terminal run transitions", a
 	assert.equal(resolveWorkerIterationLimit(undefined, getWorkerProfile("coding")), 10);
 	assert.equal(resolveWorkerIterationLimit(3, getWorkerProfile("coding")), 3);
 	assert.equal(resolveWorkerIterationLimit(30, getWorkerProfile("coding")), 10);
-	assert.equal(resolveWorkerIterationLimit(30, getWorkerProfile("review")), 2);
+	assert.equal(resolveWorkerIterationLimit(30, getWorkerProfile("review")), 3);
 	assert.equal(WorkerRunSnapshotSchema.parse({ taskId: validId, status: "queued", createdAt: "2026-11-10T10:00:00.000Z", updatedAt: "2026-11-10T10:00:00.000Z" }).profileId, "coding");
 	assert.equal(WorkTicketAdmissionSchema.safeParse({ conversationId: validId, text: "   ", cwd: "/tmp" }).success, false);
 	assert.equal(WorkTicketAdmissionSchema.safeParse({ conversationId: "bad-id", text: "prompt", cwd: "/tmp" }).success, false);

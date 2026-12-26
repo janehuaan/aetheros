@@ -99,3 +99,24 @@ test("persona settings become a system-prompt section", async () => {
 	assert.ok(withRichUi?.messages?.[0]?.content.includes("<aether_rich_ui>"));
 	assert.equal(richContext({ messages: withRichUi.messages }), undefined, "must not duplicate <aether_rich_ui>");
 });
+
+test("lean persona keeps identity, tone and language only", async () => {
+	const { buildCompactPersonaSection } = await import("../dist/agent/persona-context.js");
+	const profile = {
+		nickname: "Janehuaan",
+		userRole: "硬核全栈工程师",
+		userHabits: "原子级精准修改",
+		codeStyle: "外科手术式改动",
+		assistantName: "AetherOS",
+		assistantRole: "个人助理",
+		tone: "friendly",
+		responseLanguage: "zh-CN",
+	};
+	const compact = buildCompactPersonaSection(profile);
+	assert.match(compact, /你的名字：AetherOS/);
+	assert.match(compact, /表达自然易懂/);
+	assert.match(compact, /回复语言：简体中文/);
+	// Long preference fields stay out of the lean prompt.
+	assert.doesNotMatch(compact, /Janehuaan|硬核全栈工程师|原子级精准修改|外科手术式改动|个人助理/);
+	assert.equal(buildCompactPersonaSection({}), "");
+});

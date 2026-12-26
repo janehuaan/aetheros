@@ -1,14 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { chmod, copyFile, mkdir, realpath, stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { isAbsolute, parse, relative, resolve, sep } from "node:path";
-import { assertNodeWritesEnabled, databasePath } from "./paths.js";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { assertNodeWritesEnabled, dataDir, databasePath } from "./paths.js";
 import { ActionAuthorizationRequestSchema, ActionAuthorizationStateSchema, assertActionAuthorizationTransition, CapabilitySecurityRecordsSchema, CapabilitySchema, MandateIssueRequestSchema, McpGrantConstraintsSchema, type CapabilitySecurityRecordsContract } from "./contracts.js";
 import { evaluateCapabilityPolicy } from "./policy-engine.js";
 
 const LOCAL_OWNER = "local-user";
 const PI_WORKER = "pi-worker";
 const MANDATE_TTL_MS = 60 * 60 * 1000;
+const REMEMBERED_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 const READ_CAPABILITIES = ["workspace.read", "memory.read", "system.memory.read", "system.screen.capture", "system.ui.control", "web.read", "task.manage", "calendar.manage"];
 const mandateRevocationHandlers = new Map<string, Set<() => void>>();
 
@@ -196,6 +198,7 @@ export function authorizeAction(input: {
 	action: string;
 	resource: string;
 	argumentsDigest: string;
+	targetContentHash?: string | null;
 }): { authorizationId: string; allowed: boolean; reason: string } {
 	input = ActionAuthorizationRequestSchema.parse(input);
 	const db = openDatabase();
@@ -231,9 +234,9 @@ export function authorizeAction(input: {
 			now,
 		});
 		db.prepare(`INSERT INTO action_authorizations
-			(id, mandate_id, grant_id, capability, action, resource, arguments_digest, state, decision_reason, policy_revision, requested_at, decided_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-			.run(authorizationId, input.mandateId, grant?.id ?? null, input.capability, input.action, resource, input.argumentsDigest, decision.allowed ? "pending" : "denied", decision.reason, mandate.policy_revision, now, decision.allowed ? null : now);
+			(id, mandate_id, grant_id, capability, action, resource, arguments_digest, target_content_hash, state, decision_reason, policy_revision, requested_at, decided_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			.run(authorizationId, input.mandateId, grant?.id ?? null, input.capability, input.action, resource, input.argumentsDigest, input.targetContentHash ?? null, decision.allowed ? "pending" : "denied", decision.reason, mandate.policy_revision, now, decision.allowed ? null : now);
 		if (!decision.allowed) audit(db, mandate.owner_id, "action.denied", authorizationId, { capability: input.capability, action: input.action, resource, reason: decision.reason }, now);
 		db.exec("COMMIT");
 		return { authorizationId, ...decision };
@@ -291,6 +294,30 @@ export function updateActionAuthorization(id: string, state: AuthorizationState,
 	} finally { db.close(); }
 }
 
+/** Atomically claim an executable authorization so a replay cannot run the same side effect twice. */
+export function claimActionAuthorizationExecutable(id: string): void {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const executable = db.prepare(`SELECT 1 FROM action_authorizations a
+			JOIN execution_mandates m ON m.id=a.mandate_id
+			JOIN capability_grants g ON g.id=a.grant_id AND g.mandate_id=m.id AND g.principal_id=m.principal_id
+			JOIN security_principals p ON p.id=m.principal_id
+			JOIN security_principals owner ON owner.id=m.owner_id
+			WHERE a.id=? AND a.policy_revision=m.policy_revision AND a.state IN ('authorized','approved') AND m.state='active' AND m.expires_at>?
+			AND (a.capability!='mcp.invoke' OR a.state='approved')
+			AND g.revoked_at IS NULL AND g.expires_at>? AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(id, now, now);
+		if (!executable) throw new Error("Action authorization expired or revoked before execution");
+		const claimed = db.prepare("UPDATE action_authorizations SET consumed_at=? WHERE id=? AND consumed_at IS NULL").run(now, id);
+		if (Number(claimed.changes) !== 1) throw new Error("Action authorization was already consumed");
+		db.exec("COMMIT");
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
 /** Recheck the durable authorization immediately before a capability causes a side effect. */
 export function assertActionAuthorizationExecutable(id: string): void {
 	const db = openDatabase();
@@ -306,6 +333,20 @@ export function assertActionAuthorizationExecutable(id: string): void {
 			AND g.revoked_at IS NULL AND g.expires_at>? AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(id, now, now);
 		if (!executable) throw new Error("Action authorization expired or revoked before execution");
 	} finally { db.close(); }
+}
+
+/** Why the mandate died, read by workers so the termination message is honest
+ * instead of always reading like a security revocation. */
+const mandateRevocationReasons = new Map<string, string>();
+
+export function setMandateRevocationReason(mandateId: string, reason: string): void {
+	mandateRevocationReasons.set(mandateId, reason);
+}
+
+export function takeMandateRevocationReason(mandateId: string): string | undefined {
+	const reason = mandateRevocationReasons.get(mandateId);
+	mandateRevocationReasons.delete(mandateId);
+	return reason;
 }
 
 export function registerMandateRevocationHandler(mandateId: string, handler: () => void): () => void {
@@ -344,6 +385,9 @@ export function closeExecutionMandate(id: string, outcome: MandateOutcome): void
 		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
 		throw error;
 	} finally { db.close(); }
+	// Any settled outcome means the turn is over; closing the mandate afterwards is
+	// cleanup, not a new failure. The real outcome was already reported.
+	setMandateRevocationReason(id, "turn settled");
 	for (const mandateId of mandateIds) for (const handler of mandateRevocationHandlers.get(mandateId) ?? []) {
 		try { handler(); } catch { /* durable closure remains authoritative */ }
 	}
@@ -354,7 +398,12 @@ export function recoverInterruptedMandates(): number {
 	const now = new Date().toISOString();
 	try {
 		db.exec("BEGIN IMMEDIATE");
-		const result = db.prepare("UPDATE execution_mandates SET state = 'expired', closed_at = ? WHERE state = 'active'").run(now);
+		// A pending human decision is a legal task state: its mandate stays active so the
+		// approval can still be granted (and the turn resumed) after a daemon restart.
+		const result = db.prepare(`UPDATE execution_mandates SET state = 'expired', closed_at = ? WHERE state = 'active' AND id NOT IN (
+			SELECT a.mandate_id FROM action_authorizations a
+			JOIN security_approval_requests r ON r.action_authorization_id = a.id
+			WHERE r.state = 'pending' AND r.expires_at > ?)`).run(now, now);
 		db.prepare(`UPDATE capability_grants SET revoked_at = ?, revoke_reason = 'Daemon restarted'
 			WHERE revoked_at IS NULL AND mandate_id IN (SELECT id FROM execution_mandates WHERE state = 'expired')`).run(now);
 		db.prepare(`UPDATE action_authorizations SET state = 'expired', decision_reason = 'Daemon restarted before action completed', decided_at = ?
@@ -371,7 +420,7 @@ export function recoverInterruptedMandates(): number {
 	} finally { db.close(); }
 }
 
-export function createSecurityApprovalRequest(input: { id: string; authorizationId: string; sessionId: string; toolName: string; prompt: string; riskScore: number; expiresAt: string }): void {
+export function createSecurityApprovalRequest(input: { id: string; authorizationId: string; sessionId: string; toolName: string; prompt: string; riskScore: number; expiresAt: string; argumentsJson?: string; reasonsJson?: string; resumePayloadJson?: string }): void {
 	if (!Number.isFinite(input.riskScore) || input.riskScore < 0 || input.riskScore > 1) throw new Error("Approval risk score must be between 0 and 1");
 	const db = openDatabase();
 	const now = new Date().toISOString();
@@ -385,9 +434,10 @@ export function createSecurityApprovalRequest(input: { id: string; authorization
 			WHERE a.id=? AND a.policy_revision=m.policy_revision AND a.state IN ('pending','authorized') AND m.state='active' AND m.expires_at>?
 			AND g.revoked_at IS NULL AND g.expires_at>? AND p.disabled_at IS NULL AND owner.disabled_at IS NULL`).get(input.authorizationId, now, now);
 		if (!executable) throw new Error("Cannot request approval for an inactive or unauthorized action");
-		db.prepare(`INSERT INTO security_approval_requests(id, action_authorization_id, session_id, tool_name, prompt_digest, risk_score, state, requested_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`)
-			.run(input.id, input.authorizationId, input.sessionId, input.toolName, digest(input.prompt), input.riskScore, now, input.expiresAt);
+		db.prepare(`INSERT INTO security_approval_requests(id, action_authorization_id, session_id, tool_name, prompt_digest, risk_score, state, requested_at, expires_at, prompt, arguments_json, reasons_json, resume_payload_json)
+			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`)
+			.run(input.id, input.authorizationId, input.sessionId, input.toolName, digest(input.prompt), input.riskScore, now, input.expiresAt,
+				input.prompt, input.argumentsJson ?? null, input.reasonsJson ?? null, input.resumePayloadJson ?? null);
 		db.prepare("INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at) VALUES (?, ?, 'approval.requested', ?, ?, ?)")
 			.run(randomUUID(), LOCAL_OWNER, input.id, JSON.stringify({ authorizationId: input.authorizationId, toolName: input.toolName, riskScore: input.riskScore }), now);
 		db.exec("COMMIT");
@@ -402,10 +452,10 @@ export function finishSecurityApprovalRequest(id: string, state: "approved" | "d
 	const now = new Date().toISOString();
 	try {
 		db.exec("BEGIN IMMEDIATE");
-		const request = db.prepare(`SELECT r.action_authorization_id AS authorizationId, r.state AS approvalState, r.expires_at AS approvalExpiresAt,
+		const request = db.prepare(`SELECT r.action_authorization_id AS authorizationId, r.state AS approvalState, r.expires_at AS approvalExpiresAt, r.tool_name AS toolName,
 			a.state AS actionState, a.mandate_id AS mandateId, a.grant_id AS grantId
 			FROM security_approval_requests r JOIN action_authorizations a ON a.id=r.action_authorization_id WHERE r.id=?`).get(id) as {
-			authorizationId: string; approvalState: string; approvalExpiresAt: string; actionState: string; mandateId: string; grantId: string | null;
+			authorizationId: string; approvalState: string; approvalExpiresAt: string; toolName: string; actionState: string; mandateId: string; grantId: string | null;
 		} | undefined;
 		if (!request || request.approvalState !== "pending") { db.exec("COMMIT"); return false; }
 		let decision = state;
@@ -437,14 +487,25 @@ export function finishSecurityApprovalRequest(id: string, state: "approved" | "d
 					: db.prepare("UPDATE action_authorizations SET state='denied',decision_reason='User denied the action',decided_at=? WHERE id=? AND state IN ('pending','authorized')").run(now, request.authorizationId);
 				if (Number(actionResult.changes) === 1) {
 					if (decision === "approved" && remember) {
-						db.prepare(`INSERT INTO remembered_tool_approvals(id,owner_id,workspace_root,capability,action,resource_scope,tool_name,created_at)
-							SELECT ?,m.owner_id,m.workspace_root,a.capability,a.action,
-							CASE WHEN a.capability IN ('workspace.read','workspace.write','shell.execute') THEN m.workspace_root ELSE a.resource END,r.tool_name,?
+						const remembered = db.prepare(`SELECT a.capability AS capability, a.action AS action, a.resource AS resource, a.arguments_digest AS digest,
+							m.owner_id AS ownerId, m.workspace_root AS workspaceRoot
 							FROM action_authorizations a JOIN execution_mandates m ON m.id=a.mandate_id
-							JOIN security_approval_requests r ON r.action_authorization_id=a.id WHERE r.id=?
-							ON CONFLICT(owner_id,workspace_root,capability,action,resource_scope) DO UPDATE SET tool_name=excluded.tool_name,created_at=excluded.created_at`)
-							.run(randomUUID(), now, id);
-						audit(db, LOCAL_OWNER, "approval.remembered", request.authorizationId, { requestId: id }, now);
+							JOIN security_approval_requests r ON r.action_authorization_id=a.id WHERE r.id=?`).get(id) as {
+							capability: string; action: string; resource: string; digest: string; ownerId: string; workspaceRoot: string;
+						} | undefined;
+						if (remembered) {
+							const resourceScope = remembered.capability === "shell.execute"
+								? remembered.digest
+								: remembered.capability === "workspace.write" || remembered.capability === "workspace.read"
+									? dirname(remembered.resource)
+									: remembered.resource;
+							const rememberExpiresAt = new Date(Date.parse(now) + REMEMBERED_APPROVAL_TTL_MS).toISOString();
+							db.prepare(`INSERT INTO remembered_tool_approvals(id,owner_id,workspace_root,capability,action,resource_scope,tool_name,created_at,expires_at)
+								VALUES (?,?,?,?,?,?,?,?,?)
+								ON CONFLICT(owner_id,workspace_root,capability,action,resource_scope) DO UPDATE SET tool_name=excluded.tool_name,created_at=excluded.created_at,expires_at=excluded.expires_at`)
+								.run(randomUUID(), remembered.ownerId, remembered.workspaceRoot, remembered.capability, remembered.action, resourceScope, request.toolName ?? "tool", now, rememberExpiresAt);
+							audit(db, LOCAL_OWNER, "approval.remembered", request.authorizationId, { requestId: id, resourceScope }, now);
+						}
 					}
 					db.prepare("INSERT INTO security_audit(id, actor_id, event_type, resource_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
 						.run(randomUUID(), LOCAL_OWNER, `action.${actionState}`, request.authorizationId, JSON.stringify({ reason: decision === "approved" ? "User approved the authorized action" : "User denied the action" }), now);
@@ -468,12 +529,23 @@ export function finishSecurityApprovalRequest(id: string, state: "approved" | "d
 
 export function hasRememberedToolApproval(authorizationId: string): boolean {
 	const db = openDatabase();
+	const now = new Date().toISOString();
 	try {
-		return Boolean(db.prepare(`SELECT 1 FROM action_authorizations a JOIN execution_mandates m ON m.id=a.mandate_id
-			JOIN remembered_tool_approvals r ON r.owner_id=m.owner_id AND r.workspace_root=m.workspace_root
-			AND r.capability=a.capability AND r.action=a.action
-			AND r.resource_scope=CASE WHEN a.capability IN ('workspace.read','workspace.write','shell.execute') THEN m.workspace_root ELSE a.resource END
-			WHERE a.id=?`).get(authorizationId));
+		const action = db.prepare(`SELECT a.capability AS capability, a.action AS action, a.resource AS resource, a.arguments_digest AS digest,
+			m.owner_id AS ownerId, m.workspace_root AS workspaceRoot
+			FROM action_authorizations a JOIN execution_mandates m ON m.id=a.mandate_id WHERE a.id=?`).get(authorizationId) as {
+			capability: string; action: string; resource: string; digest: string; ownerId: string; workspaceRoot: string;
+		} | undefined;
+		if (!action) return false;
+		const resourceScope = action.capability === "shell.execute"
+			? action.digest
+			: action.capability === "workspace.write" || action.capability === "workspace.read"
+				? dirname(action.resource)
+				: action.resource;
+		return Boolean(db.prepare(`SELECT 1 FROM remembered_tool_approvals
+			WHERE owner_id=? AND workspace_root=? AND capability=? AND action=? AND resource_scope=?
+			AND (expires_at IS NULL OR expires_at > ?)`)
+			.get(action.ownerId, action.workspaceRoot, action.capability, action.action, resourceScope, now));
 	} finally { db.close(); }
 }
 
@@ -499,7 +571,8 @@ export function listCapabilitySecurityRecords(limit = 100): CapabilitySecurityRe
 				g.revoked_at AS revokedAt, g.revoke_reason AS revokeReason
 				FROM capability_grants g JOIN execution_mandates m ON m.id=g.mandate_id ORDER BY g.issued_at DESC LIMIT ?`).all(boundedLimit) as Record<string, unknown>[]).map((grant) => ({ ...grant, constraints: JSON.parse(String(grant.constraints)) as unknown }));
 		const actions = db.prepare(`SELECT id, mandate_id AS mandateId, grant_id AS grantId, capability, action, resource,
-				arguments_digest AS argumentsDigest, state, decision_reason AS decisionReason, policy_revision AS policyRevision,
+				arguments_digest AS argumentsDigest, target_content_hash AS targetContentHash, snapshot_path AS snapshotPath,
+				consumed_at AS consumedAt, state, decision_reason AS decisionReason, policy_revision AS policyRevision,
 				requested_at AS requestedAt, decided_at AS decidedAt, completed_at AS completedAt
 				FROM action_authorizations ORDER BY requested_at DESC LIMIT ?`).all(boundedLimit) as Record<string, unknown>[];
 		const approvals = db.prepare(`SELECT id, action_authorization_id AS authorizationId, session_id AS sessionId,
@@ -551,4 +624,241 @@ export function revokeCapabilityGrant(grantId: string, reason = "Revoked by loca
 
 export function digestActionArguments(value: string | Uint8Array): string {
 	return createHash("sha256").update(value).digest("hex");
+}
+
+/** Hash a file's current contents; null means it does not exist. */
+/** Expire an authorization whose recorded target digest no longer matches what is about to run. */
+export function assertTargetHashFresh(authorizationId: string, currentHash: string, message: string): void {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		const row = db.prepare("SELECT target_content_hash AS hash FROM action_authorizations WHERE id=?").get(authorizationId) as { hash: string | null } | undefined;
+		if (!row) throw new Error(`Action authorization not found: ${authorizationId}`);
+		if ((row.hash ?? "") === currentHash) return;
+		db.exec("BEGIN IMMEDIATE");
+		db.prepare(`UPDATE action_authorizations SET state=CASE WHEN state IN ('pending','authorized','approved') THEN 'expired' ELSE state END,
+			decision_reason=?, decided_at=? WHERE id=?`).run(message, now, authorizationId);
+		audit(db, LOCAL_OWNER, "approval.content_stale", authorizationId, { expectedHash: row.hash, actualHash: currentHash }, now);
+		db.exec("COMMIT");
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+	throw new Error(message);
+}
+
+export async function readTargetContentHash(absolutePath: string): Promise<string | null> {
+	// A directory is not a missing file: reject it here with a readable message
+	// instead of surfacing a bare EISDIR from the hash stream.
+	try {
+		if ((await stat(absolutePath)).isDirectory()) throw new Error(`Target is a directory, not a file: ${absolutePath}`);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+	return await new Promise((resolvePromise, rejectPromise) => {
+		const hash = createHash("sha256");
+		const stream = createReadStream(absolutePath);
+		stream.on("data", (chunk) => hash.update(chunk));
+		stream.on("error", (error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") resolvePromise(null);
+			else rejectPromise(error);
+		});
+		stream.on("end", () => resolvePromise(hash.digest("hex")));
+	});
+}
+
+/**
+ * Reject a mutation when the target file changed between approval request and
+ * execution. Marks the authorization expired and audits approval.content_stale.
+ */
+export async function assertTargetContentFresh(authorizationId: string, absolutePath: string): Promise<void> {
+	const db = openDatabase();
+	let expected: string | null;
+	try {
+		const row = db.prepare("SELECT target_content_hash AS hash FROM action_authorizations WHERE id=?").get(authorizationId) as { hash: string | null } | undefined;
+		if (!row) throw new Error(`Action authorization not found: ${authorizationId}`);
+		expected = row.hash ?? null;
+	} finally { db.close(); }
+	const current = await readTargetContentHash(absolutePath);
+	if ((expected === null && current === null) || (expected !== null && current === expected)) return;
+	const message = expected === null
+		? "Approval target was created after the approval request; refusing to overwrite"
+		: "Approval target changed during the approval wait; re-approval required";
+	const now = new Date().toISOString();
+	const staleDb = openDatabase();
+	try {
+		staleDb.exec("BEGIN IMMEDIATE");
+		staleDb.prepare(`UPDATE action_authorizations SET state=CASE WHEN state IN ('pending','authorized','approved') THEN 'expired' ELSE state END,
+			decision_reason=?, decided_at=? WHERE id=?`).run(message, now, authorizationId);
+		audit(staleDb, LOCAL_OWNER, "approval.content_stale", authorizationId, { path: absolutePath, expectedHash: expected, actualHash: current }, now);
+		staleDb.exec("COMMIT");
+	} catch (error) {
+		try { staleDb.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { staleDb.close(); }
+	throw new Error(message);
+}
+
+/** Snapshot the pre-write file so an approved mutation can be rolled back; returns the stored path. */
+export async function writeFileSnapshot(authorizationId: string, absolutePath: string): Promise<string> {
+	const directory = join(dataDir, "file-snapshots", authorizationId);
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	const snapshotPath = join(directory, basename(absolutePath));
+	await copyFile(absolutePath, snapshotPath);
+	await chmod(snapshotPath, 0o600);
+	const db = openDatabase();
+	try {
+		db.prepare("UPDATE action_authorizations SET snapshot_path=? WHERE id=?").run(snapshotPath, authorizationId);
+	} finally { db.close(); }
+	return snapshotPath;
+}
+
+/** How long a human decision may stay pending before it expires. */
+export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+
+export type DurableApproval = {
+	requestId: string;
+	sessionId: string;
+	toolName: string;
+	prompt: string;
+	riskScore: number;
+	state: string;
+	requestedAt: string;
+	expiresAt: string;
+	argumentsJson: string | null;
+	reasonsJson: string | null;
+	resumePayloadJson: string | null;
+	authorizationId: string;
+	argumentsDigest: string;
+};
+
+const DURABLE_APPROVAL_COLUMNS = `r.id AS requestId, r.session_id AS sessionId, r.tool_name AS toolName, COALESCE(r.prompt, '') AS prompt,
+	r.risk_score AS riskScore, r.state AS state, r.requested_at AS requestedAt, r.expires_at AS expiresAt,
+	r.arguments_json AS argumentsJson, r.reasons_json AS reasonsJson, r.resume_payload_json AS resumePayloadJson,
+	r.action_authorization_id AS authorizationId, a.arguments_digest AS argumentsDigest`;
+
+function toDurableApproval(row: Record<string, unknown>): DurableApproval {
+	return {
+		requestId: String(row.requestId),
+		sessionId: String(row.sessionId),
+		toolName: String(row.toolName),
+		prompt: typeof row.prompt === "string" ? row.prompt : "",
+		riskScore: Number(row.riskScore),
+		state: String(row.state),
+		requestedAt: String(row.requestedAt),
+		expiresAt: String(row.expiresAt),
+		argumentsJson: typeof row.argumentsJson === "string" ? row.argumentsJson : null,
+		reasonsJson: typeof row.reasonsJson === "string" ? row.reasonsJson : null,
+		resumePayloadJson: typeof row.resumePayloadJson === "string" ? row.resumePayloadJson : null,
+		authorizationId: String(row.authorizationId),
+		argumentsDigest: String(row.argumentsDigest),
+	};
+}
+
+/** Pending human decisions, readable after a UI reconnect or a daemon restart. */
+export function listPendingApprovalRequests(sessionId?: string): DurableApproval[] {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		// Sweep overdue pending approvals while anyone lists the inbox: a durable
+		// approval that timed out must not remain "pending" forever without a timer.
+		const overdue = db.prepare("SELECT id, action_authorization_id AS authorizationId FROM security_approval_requests WHERE state='pending' AND expires_at <= ?").all(now) as Array<{ id: string; authorizationId: string }>;
+		if (overdue.length > 0) {
+			db.exec("BEGIN IMMEDIATE");
+			try {
+				for (const row of overdue) {
+					db.prepare("UPDATE security_approval_requests SET state='expired', decided_at=? WHERE id=? AND state='pending'").run(now, row.id);
+					db.prepare("UPDATE action_authorizations SET state='expired', decision_reason='Approval expired before decision', decided_at=? WHERE id=? AND state IN ('pending','authorized')").run(now, row.authorizationId);
+					audit(db, LOCAL_OWNER, "approval.expired", row.id, { authorizationId: row.authorizationId }, now);
+				}
+				db.exec("COMMIT");
+			} catch (error) { try { db.exec("ROLLBACK"); } catch { /* closed */ } throw error; }
+		}
+		const rows = db.prepare(`SELECT ${DURABLE_APPROVAL_COLUMNS}
+			FROM security_approval_requests r JOIN action_authorizations a ON a.id = r.action_authorization_id
+			WHERE r.state = 'pending' AND r.expires_at > ?${sessionId ? " AND r.session_id = ?" : ""}
+			ORDER BY r.requested_at`).all(...(sessionId ? [now, sessionId] : [now])) as Record<string, unknown>[];
+		return rows.map(toDurableApproval);
+	} finally { db.close(); }
+}
+
+/** A single approval in any state; the resume path reads it after the decision lands. */
+/** Mark a durable approval as the one-time grant for a resumed turn. */
+export function markApprovalReusable(requestId: string): void {
+	const db = openDatabase();
+	try {
+		db.prepare("UPDATE security_approval_requests SET resume_reusable=1 WHERE id=? AND state='approved'").run(requestId);
+	} finally { db.close(); }
+}
+
+export function getApprovalRequest(requestId: string): DurableApproval | undefined {
+	const db = openDatabase();
+	try {
+		const row = db.prepare(`SELECT ${DURABLE_APPROVAL_COLUMNS}
+			FROM security_approval_requests r JOIN action_authorizations a ON a.id = r.action_authorization_id
+			WHERE r.id = ?`).get(requestId) as Record<string, unknown> | undefined;
+		return row ? toDurableApproval(row) : undefined;
+	} finally { db.close(); }
+}
+
+/**
+ * Waiting for a human is a legal task state that may outlive a mandate's default TTL.
+ * Extend the waiting mandate (and its grants) up to the approval deadline, bounded.
+ */
+export function extendMandateForAuthorization(authorizationId: string, until: string): void {
+	// Approvals are bounded to a week by the daemon; never extend a mandate past that.
+	const capped = new Date(Math.min(Date.parse(until), Date.now() + 7 * 24 * 60 * 60 * 1000)).toISOString();
+	if (!Number.isFinite(Date.parse(capped))) return;
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const action = db.prepare("SELECT mandate_id AS mandateId FROM action_authorizations WHERE id=?").get(authorizationId) as { mandateId: string } | undefined;
+		if (action) {
+			const extended = db.prepare("UPDATE execution_mandates SET expires_at=? WHERE id=? AND state='active' AND expires_at<?").run(capped, action.mandateId, capped);
+			if (Number(extended.changes) === 1) {
+				db.prepare("UPDATE capability_grants SET expires_at=? WHERE mandate_id=? AND revoked_at IS NULL AND expires_at<?").run(capped, action.mandateId, capped);
+				audit(db, LOCAL_OWNER, "mandate.extended_for_approval", action.mandateId, { until: capped }, now);
+			}
+		}
+		db.exec("COMMIT");
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
+}
+
+/**
+ * One-time reuse of a durable approval: the resumed turn re-issues the same tool call
+ * under a fresh mandate, and the exact arguments digest + session + tool name match the
+ * decision the human already made. Consuming the old authorization makes it single-use.
+ */
+export function reuseDurableApproval(authorizationId: string, sessionId: string, toolName: string): boolean {
+	const db = openDatabase();
+	const now = new Date().toISOString();
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const current = db.prepare("SELECT arguments_digest AS digest, target_content_hash AS targetHash, state FROM action_authorizations WHERE id=?").get(authorizationId) as { digest: string; targetHash: string | null; state: string } | undefined;
+		if (!current || !["pending", "authorized"].includes(current.state)) { db.exec("COMMIT"); return false; }
+		// The target must still be the file the human saw: same digest AND same pre-write hash.
+		const prior = db.prepare(`SELECT r.id AS requestId, a.id AS priorAuthorizationId
+			FROM security_approval_requests r JOIN action_authorizations a ON a.id = r.action_authorization_id
+			WHERE r.session_id=? AND r.tool_name=? AND r.state='approved' AND r.expires_at>?
+			AND r.resume_reusable=1
+			AND a.arguments_digest=? AND a.target_content_hash IS ? AND a.consumed_at IS NULL
+			ORDER BY r.decided_at DESC LIMIT 1`).get(sessionId, toolName, now, current.digest, current.targetHash) as { requestId: string; priorAuthorizationId: string } | undefined;
+		if (!prior) { db.exec("COMMIT"); return false; }
+		const consumed = db.prepare("UPDATE action_authorizations SET consumed_at=? WHERE id=? AND consumed_at IS NULL").run(now, prior.priorAuthorizationId);
+		if (Number(consumed.changes) !== 1) { db.exec("COMMIT"); return false; }
+		db.prepare("UPDATE security_approval_requests SET resume_reusable=0 WHERE id=?").run(prior.requestId);
+		const approved = db.prepare("UPDATE action_authorizations SET state='approved', decision_reason='Reused a durable user approval', decided_at=? WHERE id=? AND state IN ('pending','authorized')").run(now, authorizationId);
+		if (Number(approved.changes) !== 1) { db.exec("ROLLBACK"); return false; }
+		audit(db, LOCAL_OWNER, "approval.reused", authorizationId, { requestId: prior.requestId, priorAuthorizationId: prior.priorAuthorizationId }, now);
+		db.exec("COMMIT");
+		return true;
+	} catch (error) {
+		try { db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+		throw error;
+	} finally { db.close(); }
 }

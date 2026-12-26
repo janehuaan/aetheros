@@ -13,6 +13,30 @@ const here = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(here, "..");
 const desktopDir = join(rootDir, "apps/desktop");
 
+/**
+ * Is this process running inside a daemon-hosted turn?
+ *
+ * `--force` exists to restart past an active turn, but a turn that runs the update itself is the
+ * active turn: restarting the daemon kills the command that asked for it, so the turn dies with
+ * "Command aborted" and the user only sees that something stopped halfway. Walk the parent chain
+ * to the daemon pid and refuse to restart ourselves.
+ */
+function launchedFromDaemon(daemonPid) {
+	const target = Number(daemonPid);
+	if (!Number.isInteger(target) || target <= 0) return false;
+	let pid = process.ppid;
+	for (let depth = 0; depth < 8 && pid && pid > 1; depth += 1) {
+		if (pid === target) return true;
+		try {
+			const parent = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).trim());
+			pid = Number.isInteger(parent) ? parent : 0;
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
 function parseArgs(argv) {
 	const opts = {
 		skipBuild: false,
@@ -334,6 +358,15 @@ async function main() {
 		console.log(
 			`⚠️  内核已写入 ${releaseDir}，但检测到 ${runningCount} 个正在运行的对话轮次；为避免中断任务未强制重启。任务结束后点击设置页重启守护进程或加 --force 即可生效（耗时 ${elapsed}s）。`,
 		);
+		return;
+	}
+	if (runningCount > 0 && launchedFromDaemon(live.health?.pid)) {
+		const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+		console.log(
+			`⚠️  这条命令运行在 daemon 的对话轮次里，重启会中断发起它的那一轮，因此即使加 --force 也不重启（耗时 ${elapsed}s）。`,
+		);
+		console.log(`   内核已就绪：${releaseDir}`);
+		console.log("   本轮结束后在设置页点「重启守护进程」即可生效。");
 		return;
 	}
 

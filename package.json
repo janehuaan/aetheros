@@ -8,7 +8,7 @@
     "packages/*"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "build": "yarn --cwd apps/desktop build",
@@ -22,6 +22,8 @@
     "typecheck": "yarn --cwd packages/superagent build && yarn --cwd apps/desktop typecheck && yarn --cwd apps/node-daemon typecheck",
     "test": "yarn --cwd apps/desktop test",
     "cost": "python3 scripts/cost-baseline.py",
+    "marketplace:sync": "node scripts/sync-marketplace-npm.mjs",
+    "marketplace:check": "node scripts/sync-marketplace-npm.mjs --check",
     "verify:chat-scroll": "node scripts/verify-chat-scroll.mjs",
     "shot:chat": "node scripts/shot-chat.mjs",
     "durable:prepare": "bash scripts/vendor-pi-durable.sh",

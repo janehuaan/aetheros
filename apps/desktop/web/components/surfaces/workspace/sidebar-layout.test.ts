@@ -23,23 +23,19 @@ describe("personal-assistant sidebar layout", () => {
     expect(bar).toContain("flex: 0 0 42px");
     expect(bar).not.toContain("position: absolute");
   });
-	it("bounds the overview so long activity cannot push the composer below a short window", () => {
-		const overview = rule(".pa-chat-overview");
-		expect(overview).toContain("flex: 0 0 36px");
-		expect(overview).toContain("height: 36px");
-		expect(overview).toContain("max-height: 36px");
-		expect(overview).toContain("overflow-y: hidden");
+	it("removes the redundant chat status strip while keeping header controls", () => {
+		const source = readFileSync(new URL("./workspace-preview.tsx", import.meta.url), "utf8");
+		expect(source).not.toContain("<ChatStatusBar");
+		expect(source).not.toContain("listActionCards");
+		expect(source).toContain('aria-label="展开侧边栏"');
+		expect(source).toContain('<div className="pa-unified-header-center">');
+		expect(source).toContain('<div className="pa-unified-header-right">');
+		expect(css).not.toContain(".pa-chat-overview");
+
     const split = rule(".personal-assistant-theme .workspace-preview-split-container");
     expect(split).toContain("flex: 1 1 0");
     expect(split).toContain("min-height: 0");
     expect(split).toContain("height: auto");
     expect(rule(".personal-assistant-theme .workspace-preview-chat-pane")).toContain("min-width: 0");
-  });
-  it("adapts overview cards to available center width rather than total window width", () => {
-		expect(css).toContain("@container workspace-main (max-width: 520px)");
-		expect(css).toContain(".pa-focus-cards { grid-template-columns: minmax(0, 1fr); }");
-		const source = readFileSync(new URL("./workspace-preview.tsx", import.meta.url), "utf8");
-		expect(source).toContain("<ChatStatusBar");
-		expect(source.indexOf("<ChatStatusBar")).toBeLessThan(source.indexOf('<div className="pa-presence-wrap">'));
   });
 });

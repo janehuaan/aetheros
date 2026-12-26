@@ -230,12 +230,7 @@ import { ComposerPredictions } from "./composer-predictions";
 import "../crew/crew.css";
 import { expandMentions, mentionCandidates as buildMentionCandidates } from "../../../lib/mentions";
 import { collapseDuplicateUserTurns, withOptimisticMessage } from "../../../lib/feed-dedupe";
-import { ChatStatusBar } from "./chat-status-bar";
 import { QueuedFollowUpNotice } from "./queued-follow-up-notice";
-import {
-	AgentPresenceCard,
-} from "./personal-agent-blocks";
-import type { AgentActivityItem, AgentPresenceStatus } from "./personal-agent-blocks";
 import { MessageInteractionContext, type MessageInteractionContextValue } from "../../../lib/message-interactions";
 import { buildStageScenes } from "../../../lib/living-stage";
 import {
@@ -405,7 +400,6 @@ export function ReferenceWorkspacePreview({
 	onOpenShortcuts,
 	onSwitchWorkspace,
 	userProfile,
-	onOpenAccount,
 	pendingUiRequest,
 	respondingUiRequest,
 	onRespondUiRequest,
@@ -484,7 +478,6 @@ export function ReferenceWorkspacePreview({
 	onOpenShortcuts?: () => void;
 	onSwitchWorkspace?: (cwd?: string) => void;
 	userProfile?: { nickname?: string; avatarEmoji?: string; avatarUrl?: string; assistantName?: string };
-	onOpenAccount?: () => void;
 	pendingUiRequest?: BlockingConversationUiRequest;
 	respondingUiRequest?: boolean;
 	onRespondUiRequest?: (response: ConversationUiResponse) => Promise<void>;
@@ -518,28 +511,8 @@ export function ReferenceWorkspacePreview({
 	// fabricated roadmap with fake progress.
 	const activeGoal = activeGoals[0] ?? null;
 
-	const [now, setNow] = useState(new Date());
-	useEffect(() => {
-		const timer = setInterval(() => setNow(new Date()), 30000);
-		return () => clearInterval(timer);
-	}, []);
-
-	const formattedDateTime = useMemo(() => {
-		const year = now.getFullYear();
-		const month = String(now.getMonth() + 1).padStart(2, "0");
-		const date = String(now.getDate()).padStart(2, "0");
-		const days = ["日", "一", "二", "三", "四", "五", "六"];
-		const dayName = days[now.getDay()];
-		const hours = String(now.getHours()).padStart(2, "0");
-		const minutes = String(now.getMinutes()).padStart(2, "0");
-		return `${year}年${month}月${date}日 星期${dayName} ${hours}:${minutes}`;
-	}, [now]);
-
 	const userName = userProfile?.nickname?.trim() || "用户";
 	const avatarInitial = (userProfile?.nickname?.trim() || "U").slice(0, 1).toUpperCase();
-	const hour = now.getHours();
-	const greeting =
-		hour < 12 ? `早安，${userName}` : hour < 18 ? `下午好，${userName}` : `晚上好，${userName}`;
 
 	const initialKey = selectedInstanceId ?? "__new_draft__";
 	const [draft, setDraft] = useState(() => draftStore.getDraft(initialKey)?.text ?? "");
@@ -805,69 +778,83 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 		Record<string, boolean>
 	>({});
 	const [showAllUngrouped, setShowAllUngrouped] = useState(false);
-	const [agentActivity, setAgentActivity] = useState<AgentActivityItem[]>([]);
-	const [agentBubble, setAgentBubble] = useState<
-		{ text: string; detail?: string; tone: "info" | "warn" } | undefined
-	>();
 	const isWorking = Boolean(streaming || conversation?.state?.isStreaming || sending || dispatching || optimisticMessage || runningTools.length > 0);
-	const agentStatus: AgentPresenceStatus = isWorking ? "working" : "idle";
-	const agentStatusDetail =
-		runningTools.length > 0
-			? `正在执行 ${runningTools.length} 个工具${runningTools[0]?.toolName ? `：${runningTools[0].toolName}` : ""}`
-			: isWorking
-				? "正在组织回复…"
-				: `${greeting} · 待命中，后台持续观察工作区`;
-
+	type BtwStep = { kind: "tool_start" | "tool_end" | "message"; title: string; detail?: string; isError?: boolean; at: number };
+	type BtwRun = { id: string; task: string; status: "running" | "done" | "failed"; steps: BtwStep[]; streamText?: string; summary?: string; startedAt: number; expanded: boolean };
+	const [btwRuns, setBtwRuns] = useState<BtwRun[]>([]);
+	const [btwNow, setBtwNow] = useState(() => Date.now());
+	type SubagentNode = { id: string; parentId: string | null; kind: "task" | "tool" | "message" | "step"; title: string; detail?: string; status: "running" | "done" | "failed"; isError?: boolean; at: number };
+	type SubagentTask = { id: string; parentId: string | null; kind: "readonly" | "write" | "swarm"; title: string; status: "running" | "done" | "failed"; startedAt: number; finishedAt?: number; summary?: string; nodes: SubagentNode[] };
+	const [subagentTasks, setSubagentTasks] = useState<SubagentTask[]>([]);
+	type PlanStep = { title: string; status: "pending" | "in_progress" | "completed" };
+	const [agentPlan, setAgentPlan] = useState<{ steps: PlanStep[]; explanation?: string; updatedAt: number } | null>(null);
+	const activeSessionId = conversation?.state?.sessionId || conversation?.instance?.sessionId || selectedInstanceId;
 	useEffect(() => {
-		let active = true;
-		const clock = (iso?: string) => {
-			if (!iso) return "";
-			const d = new Date(iso);
-			if (Number.isNaN(d.getTime())) return "";
-			return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+		const handler = (raw: Event) => {
+			const plan = (raw as CustomEvent).detail as { steps?: unknown; explanation?: unknown; updatedAt?: unknown } | undefined;
+			if (!plan || !Array.isArray(plan.steps)) return;
+			const steps = plan.steps.filter((step): step is PlanStep => Boolean(step && typeof step === "object" && typeof (step as { title?: unknown }).title === "string"));
+			if (steps.length) setAgentPlan({ steps, explanation: typeof plan.explanation === "string" ? plan.explanation : undefined, updatedAt: typeof plan.updatedAt === "number" ? plan.updatedAt : Date.now() });
 		};
-		const load = async () => {
-			const raw: { ts: number; item: AgentActivityItem }[] = [];
-			try {
-				const res = await desktopApi.listActionCards(undefined, 6);
-				for (const c of res.cards ?? []) {
-					raw.push({
-						ts: new Date(c.createdAt).getTime() || 0,
-						item: { id: c.id, time: clock(c.createdAt), label: c.title, detail: c.summary, kind: "card" },
-					});
-				}
-			} catch {
-				// ignore
-			}
-			try {
-				const openRes = await desktopApi.listActionCards("open", 3);
-				const first = openRes.cards?.[0];
-				if (active) {
-					setAgentBubble(
-						first ? { text: first.title, detail: first.summary, tone: "warn" } : undefined,
-					);
-				}
-			} catch {
-				// ignore
-			}
-			for (const r of taskRuns ?? []) {
-				const when = r.finishedAt || r.startedAt || r.createdAt;
-				raw.push({
-					ts: new Date(when).getTime() || 0,
-					item: { id: r.id, time: clock(when), label: `任务运行 · ${r.status}`, detail: r.result || r.error || undefined, kind: "run" },
-				});
-			}
-			raw.sort((a, b) => b.ts - a.ts);
-			if (active) setAgentActivity(raw.slice(0, 6).map((r) => r.item));
+		const settledHandler = (raw: Event) => {
+			const detail = (raw as CustomEvent).detail as { sessionId?: unknown } | undefined;
+			if (!detail) return;
+			// Only dismiss the plan of the conversation that just settled; another session's
+			// completion must not hide the plan the user is currently watching.
+			if (typeof detail.sessionId === "string" && detail.sessionId && activeSessionId && detail.sessionId !== activeSessionId) return;
+			setAgentPlan(null);
 		};
-		void load();
-		const handler = () => void load();
-		window.addEventListener("aether:proactive", handler);
+		window.addEventListener("aether:plan-event", handler as EventListener);
+		window.addEventListener("aether:turn-settled", settledHandler as EventListener);
 		return () => {
-			active = false;
-			window.removeEventListener("aether:proactive", handler);
+			window.removeEventListener("aether:plan-event", handler as EventListener);
+			window.removeEventListener("aether:turn-settled", settledHandler as EventListener);
 		};
-	}, [taskRuns]);
+	}, [activeSessionId]);
+	useEffect(() => {
+		const handler = (raw: Event) => {
+			const task = (raw as CustomEvent).detail as SubagentTask | undefined;
+			if (!task || typeof task.id !== "string") return;
+			setSubagentTasks((current) => [task, ...current.filter((item) => item.id !== task.id)].slice(0, 20));
+		};
+		window.addEventListener("aether:subagent-event", handler as EventListener);
+		void desktopApi.listSubagents?.().then((res) => { if (Array.isArray(res?.tasks)) setSubagentTasks(res.tasks); }).catch(() => undefined);
+		return () => window.removeEventListener("aether:subagent-event", handler as EventListener);
+	}, []);
+	useEffect(() => {
+		if (!btwRuns.some((run) => run.status === "running")) return;
+		const timer = setInterval(() => setBtwNow(Date.now()), 1_000);
+		return () => clearInterval(timer);
+	}, [btwRuns]);
+	useEffect(() => {
+		const handler = (raw: Event) => {
+			const detail = (raw as CustomEvent).detail as { btwId?: unknown; phase?: unknown; step?: unknown; toolName?: unknown; isError?: unknown; text?: unknown; error?: unknown; detail?: unknown; delta?: unknown; at?: unknown } | undefined;
+			if (!detail || typeof detail.btwId !== "string") return;
+			const id = detail.btwId;
+			const phase = typeof detail.phase === "string" ? detail.phase : "";
+			setBtwRuns((current) => current.map((run) => {
+				if (run.id !== id) return run;
+				if (phase === "delta") {
+					if (typeof detail.delta !== "string" || !detail.delta) return run;
+					return { ...run, streamText: `${run.streamText ?? ""}${detail.delta}`.slice(-24000) };
+				}
+				if (phase === "thinking") return run;
+				if (phase === "done") return { ...run, status: "done", streamText: "", summary: typeof detail.text === "string" ? detail.text : run.summary };
+				if (phase === "failed") return { ...run, status: "failed", streamText: "", summary: typeof detail.error === "string" ? detail.error : "子代理失败" };
+				if (phase !== "step") return run;
+				const at = typeof detail.at === "number" ? detail.at : Date.now();
+				const detailText = typeof detail.detail === "string" ? detail.detail : undefined;
+				let step: BtwStep | undefined;
+				if (detail.step === "tool_start" && typeof detail.toolName === "string") step = { kind: "tool_start", title: `调用 ${detail.toolName}`, detail: detailText, at };
+				else if (detail.step === "tool_end" && typeof detail.toolName === "string") step = { kind: "tool_end", title: `${detail.toolName} ${detail.isError === true ? "失败" : "完成"}`, detail: detailText, isError: detail.isError === true, at };
+				else if (detail.step === "message_end" && typeof detail.text === "string") step = { kind: "message", title: "子代理输出", detail: detail.text, at };
+				if (!step) return run;
+				return { ...run, streamText: "", steps: [...run.steps, step].slice(-60) };
+			}));
+		};
+		window.addEventListener("aether:btw-event", handler as EventListener);
+		return () => window.removeEventListener("aether:btw-event", handler as EventListener);
+	}, []);
 	const toggleProjectCollapsed = (
 		cwd: string,
 		collapsedNow: boolean,
@@ -1057,6 +1044,7 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 			}
 
 			if (message.role === "toolResult") {
+				if (message.toolName === "update_plan") return;
 				let match = currentActions.find((a) => a.output === undefined && (a.id === message.toolCallId || a.name === message.toolName || !a.name));
 				if (!match && message.toolCallId) {
 					// Search backwards in previously flushed actions items
@@ -1162,6 +1150,7 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 				if (toolCallBlocks.length > 0) {
 					activityStart ??= index;
 					for (const tc of toolCallBlocks) {
+						if (tc.name === "update_plan") continue;
 						const actionId = tc.id || `tc_${index}_${currentActions.length}`;
 						if (seenActionIds.has(actionId)) {
 							continue;
@@ -1707,8 +1696,57 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 			onNewConversation();
 			return true;
 		}
+		if (lowerCmd === "/btw" || lowerCmd === "/旁问") {
+			if (!args) {
+				setAttachmentNotice("用法：/btw 问题（只读旁问）或 /btw --write 任务（隔离 worktree 可写子代理）");
+				return true;
+			}
+			const writeMatch = /^(?:--write|write)\s+([\s\S]+)$/i.exec(args);
+			if (writeMatch) {
+				const taskPrompt = writeMatch[1].trim();
+				if (!workspace) { setAttachmentNotice("可写 /btw 需要当前会话有工作区"); return true; }
+				if (!taskPrompt) { setAttachmentNotice("用法：/btw --write 要交给可写子代理的任务"); return true; }
+				setAttachmentNotice(`可写 BTW 子代理已派发到隔离 worktree：${taskPrompt.slice(0, 80)}${taskPrompt.length > 80 ? "…" : ""}`);
+				const subagentId = crypto.randomUUID();
+				void desktopApi.startAutoPilotTask({ cwd: workspace, prompt: taskPrompt, subagentId })
+					.then((task) => { setActiveAutoPilotTask(task); setAutoPilotOpen(true); })
+					.catch((error) => setAttachmentNotice(`可写 BTW 子代理失败：${error instanceof Error ? error.message : String(error)}`));
+				return true;
+			}
+			const btwId = crypto.randomUUID();
+			setBtwNow(Date.now());
+			setBtwRuns((current) => [{ id: btwId, task: args, status: "running" as const, steps: [] as BtwStep[], streamText: "", startedAt: Date.now(), expanded: true }, ...current].slice(0, 3));
+			setAttachmentNotice(`BTW 子代理已启动：${args.slice(0, 80)}${args.length > 80 ? "…" : ""}`);
+			void (async () => {
+				try {
+					const result = await desktopApi.spawnSubagent({
+						goal: args,
+						role: "BTW side agent",
+						requestId: btwId,
+						...(workspace ? { cwd: workspace } : {}),
+						...(selectedInstanceId ? { sessionId: selectedInstanceId } : {}),
+					});
+					const summary = (result.summary ?? "").trim();
+					if (!result.success || !summary) throw new Error(result.error ?? "子代理未返回结论");
+					setBtwRuns((current) => current.map((run) => run.id === btwId ? { ...run, status: "done", summary } : run));
+					const merged = `【BTW 子代理结果】\n任务：${args}\n\n${summary}`;
+					if (isWorking && onSteer) {
+						try { await onSteer(merged, [], []); return; } catch { /* foreground ended; fall through */ }
+					}
+					if (onFollowUp) {
+						try { await onFollowUp(merged, [], []); return; } catch { /* queue full; fall through */ }
+					}
+					await onSend(merged, [], []);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					setBtwRuns((current) => current.map((run) => run.id === btwId ? { ...run, status: "failed", summary: message } : run));
+					setAttachmentNotice(`BTW 子代理失败：${message}`);
+				}
+			})();
+			return true;
+		}
 		if (lowerCmd === "/help" || lowerCmd === "/帮助") {
-			setAttachmentNotice("快捷命令：/清屏 /压缩 /模型 /思考 /快速 /深度 /模式 /重命名 /导出 /复制 /统计 /记住 /任务 /能力 /技能 /mcp /市场 /运行时");
+			setAttachmentNotice("快捷命令：/清屏 /压缩 /模型 /思考 /快速 /深度 /模式 /重命名 /导出 /复制 /统计 /记住 /任务 /btw /能力 /技能 /mcp /市场 /运行时");
 			return true;
 		}
 		if (lowerCmd === "/remember" || lowerCmd === "/记住") {
@@ -1827,6 +1865,7 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 			local?.id === "mode" ||
 			local?.id === "copy" ||
 			local?.id === "stats" ||
+			local?.id === "btw" ||
 			local?.id === "help"
 		) {
 			void handleLocalSlash(item.label);
@@ -2009,6 +2048,14 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 	const submitSteer = async (): Promise<void> => {
 		const message = draft.trim();
 		if (!message && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0) return;
+		// Slash commands are still commands while a turn is running; /btw must spawn
+		// its side agent instead of being injected as a steer message.
+		if (message.startsWith("/") && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0 && (await handleLocalSlash(message))) {
+			draftStore.clearDraft(selectedInstanceId ?? "__new_draft__");
+			setDraft("");
+			setSlashOpen(false);
+			return;
+		}
 		scrollToBottom();
 		await sendComposer(onSteer ?? onSend);
 		flashSteered();
@@ -2024,7 +2071,27 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 	const submitFollowUp = async (): Promise<void> => {
 		const message = draft.trim();
 		if (!message && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0) return;
+		if (message.startsWith("/") && attachments.length === 0 && documents.length === 0 && referencedSessions.length === 0 && (await handleLocalSlash(message))) {
+			draftStore.clearDraft(selectedInstanceId ?? "__new_draft__");
+			setDraft("");
+			setSlashOpen(false);
+			return;
+		}
 		await sendComposer(onFollowUp ?? onSend);
+	};
+
+	/** Stop the running turn, wait for the daemon to settle, then send this draft as a new turn. */
+	const submitStopAndSend = async (): Promise<void> => {
+		const message = draft.trim();
+		if ((!message && attachments.length === 0 && documents.length === 0) || !selectedInstanceId) return;
+		try {
+			await desktopApi.abortConversation(selectedInstanceId, "stop_then_send");
+			// Abort is asynchronous on the daemon side; give the turn state one beat to settle.
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			await sendComposer(onSend);
+		} catch (error) {
+			setAttachmentNotice(`停止并发送失败：${error instanceof Error ? error.message : String(error)}`);
+		}
 	};
 
 	// App.sendMessage reports failures in its own state and rethrows so the
@@ -2273,9 +2340,9 @@ const [contextPickerOpen, setContextPickerOpen] = useState(false);
 
 				{/* Primary Navigation */}
 <nav className="pa-nav-group">
-{(["today", "chat", "goals", "projects", "memory", "activity", "agent"] as const).map((view) => {
-const labels = { today: "今日", chat: "对话", goals: "目标", projects: "项目", memory: "记忆", activity: "活动", agent: "智能体" };
-const icons = { today: Home, chat: MessageSquare, goals: Target, projects: Folder, memory: BrainCircuit, activity: Clock3, agent: Shield };
+{(["today", "chat", "goals", "projects", "memory", "activity", "tasks", "agent"] as const).map((view) => {
+const labels = { today: "今日", chat: "对话", goals: "目标", projects: "项目", memory: "记忆", activity: "活动", tasks: "定时任务", agent: "智能体" };
+const icons = { today: Home, chat: MessageSquare, goals: Target, projects: Folder, memory: BrainCircuit, activity: Clock3, tasks: ListTodo, agent: Shield };
 const Icon = icons[view];
 const selected = activeView === view || (view === "activity" && activeView === "git");
 return (
@@ -2575,14 +2642,6 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 						<button
 							type="button"
 							className="today-os-popover-item"
-							onClick={() => { setProfileMenuOpen(false); onOpenAccount?.(); }}
-						>
-							<User size={14} />
-							<span>个人画像与档案</span>
-						</button>
-						<button
-							type="button"
-							className="today-os-popover-item"
 							onClick={() => { setProfileMenuOpen(false); onOpenSettings(); }}
 						>
 							<Settings size={14} />
@@ -2639,42 +2698,6 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 											<PanelLeftOpen size={15} />
 										</button>
 									)}
-									<ChatStatusBar key={selectedInstanceId ?? "new-chat"}
-										status={agentStatus}
-										detail={agentStatusDetail}
-										notice={agentBubble?.text}
-										compact
-										onNavigate={onNavigate}
-									>
-										{/* dots 式常驻 Agent 形象（问候 + 实时状态 + 最近活动） */}
-										<div className="pa-presence-wrap">
-											<AgentPresenceCard
-												agentName="AetherOS"
-												status={agentStatus}
-												detail={agentStatusDetail}
-												dateText={formattedDateTime}
-												activity={agentActivity}
-												bubble={agentBubble}
-											/>
-										</div>
-
-										{/* 今天的重点 */}
-										<div className="pa-focus-container">
-											<div className="pa-focus-header">
-												<Sparkles size={14} color="var(--accent)" />
-												<span>今天的重点</span>
-												<span className="pa-focus-summary">{activeGoals.length > 0 ? `${activeGoals.length} 个活跃目标` : "尚未设定目标"}</span>
-											</div>
-											<div className="pa-focus-cards">
-												{activeGoals.length > 0 ? activeGoals.slice(0, 3).map((goal) => (
-													<button type="button" key={goal.id} className="pa-focus-card" onClick={() => onNavigate("goals")}>
-														<div className="pa-focus-card-title-row"><Target size={13} /><span>{goal.title}</span></div>
-														<div className="pa-focus-card-body">已完成 {Math.round(Math.max(0, Math.min(1, goal.progress ?? 0)) * 100)}%</div>
-													</button>
-												)) : <button type="button" className="pa-focus-card" onClick={() => onNavigate("goals")}>去「目标」设定今天的重点</button>}
-											</div>
-										</div>
-									</ChatStatusBar>
 								</div>
 
 								<div className="pa-unified-header-center">
@@ -3364,6 +3387,111 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 							</div>
 						</div>
 					)}
+					{agentPlan && (
+						<div className="agent-plan-panel" role="status" aria-label="当前任务计划">
+							<div className="agent-plan-head">
+								<span>任务计划</span>
+								<span className="agent-plan-progress">{agentPlan.steps.filter((step) => step.status === "completed").length}/{agentPlan.steps.length}</span>
+								<button type="button" className="btw-run-close" aria-label="关闭任务计划" onClick={() => setAgentPlan(null)}><X size={12} /></button>
+							</div>
+							{agentPlan.explanation && <div className="agent-plan-note">{agentPlan.explanation}</div>}
+							<ol className="agent-plan-steps">
+								{agentPlan.steps.map((step, index) => (
+									<li key={`${index}-${step.title}`} className={`is-${step.status}`}>
+										<span className="agent-plan-mark">{step.status === "completed" ? "✓" : step.status === "in_progress" ? "▸" : "○"}</span>
+										<span className="agent-plan-index">{index + 1}.</span>
+										<span>{step.title}</span>
+									</li>
+								))}
+							</ol>
+						</div>
+					)}
+					{/* Read-only research agents are noise in the chat: their work already appears as tool
+					    results, and /btw has its own transcript panel. Only live writable/swarm agents get a tree. */}
+					{subagentTasks.filter((task) => task.status === "running" && task.kind !== "readonly").length > 0 && (
+						<div className="subagent-tree-panel" role="status" aria-label="子代理任务">
+							<div className="subagent-tree-head">
+								<span>子代理运行中</span>
+								<span className="subagent-tree-count">{subagentTasks.filter((task) => task.status === "running" && task.kind !== "readonly").length} 个任务 · 实时进度</span>
+							</div>
+							{subagentTasks.filter((task) => task.status === "running" && task.kind !== "readonly").map((task) => {
+								const nodes = task.nodes.filter((node) => node.kind !== "task");
+								const visibleNodes = nodes.slice(-4);
+								return (
+									<div className={`subagent-task is-${task.status}`} key={task.id}>
+										<div className="subagent-task-head">
+											<span className="subagent-task-dot" />
+											<span className="subagent-task-kind">{task.kind === "write" ? "可写" : task.kind === "swarm" ? "泳道" : "只读"}</span>
+											<span className="subagent-task-title" title={task.title}>{task.title}</span>
+											<span className="subagent-task-status">运行中</span>
+										</div>
+										{nodes.length > 0 && (
+											<ul className="subagent-task-nodes" aria-label="最近步骤">
+												{visibleNodes.map((node) => (
+													<li key={node.id} className={`is-${node.kind}${node.isError ? " is-error" : ""}`} title={node.detail ?? undefined}>
+														<span className="subagent-node-title">{node.title}</span>
+													</li>
+												))}
+											</ul>
+										)}
+									</div>
+								);
+							})}
+						</div>
+					)}
+					{btwRuns.length > 0 && (
+						<div className="btw-panel" role="status" aria-label="BTW 子代理进度">
+							{btwRuns.map((run) => {
+								const elapsed = Math.max(0, Math.round(((run.status === "running" ? btwNow : Date.now()) - run.startedAt) / 1000));
+								return (
+									<div className={`btw-run is-${run.status}${run.expanded ? " is-expanded" : ""}`} key={run.id}>
+										<div className="btw-run-head">
+											<span className="btw-run-dot" />
+											<strong>BTW</strong>
+											<span className="btw-run-task" title={run.task}>{run.task}</span>
+											<span className="btw-run-status">{elapsed}s · {run.status === "running" ? "运行中" : run.status === "done" ? "已完成" : "失败"}</span>
+											{run.status === "running" && (
+												<button type="button" className="btw-run-action" onClick={() => { void desktopApi.cancelSubagent(run.id).catch(() => undefined); }}>
+													停止
+												</button>
+											)}
+											<button type="button" className="btw-run-action" onClick={() => setBtwRuns((current) => current.map((item) => item.id === run.id ? { ...item, expanded: !item.expanded } : item))}>
+												{run.expanded ? "收起" : "展开"}
+											</button>
+											<button type="button" className="btw-run-close" aria-label="关闭 BTW 进度" onClick={() => setBtwRuns((current) => current.filter((item) => item.id !== run.id))}>
+												<X size={12} />
+											</button>
+										</div>
+										{run.expanded && (
+											<div className="btw-transcript">
+												{run.steps.length === 0 ? (
+													<span className="btw-run-hint">子代理启动中…</span>
+												) : run.steps.map((step, index) => (
+													<div className={`btw-step is-${step.kind}${step.isError ? " is-error" : ""}`} key={`${run.id}-${index}`}>
+														<span className="btw-step-title">{step.title}</span>
+														{step.detail && <pre className="btw-step-detail">{step.detail}</pre>}
+													</div>
+												))}
+												{run.streamText ? (
+													<div className="btw-step is-message is-streaming">
+														<span className="btw-step-title">正在输出…</span>
+														<pre className="btw-step-detail">{run.streamText}</pre>
+													</div>
+												) : null}
+											</div>
+										)}
+										{run.status === "done" && run.summary && (
+											<details className="btw-summary">
+												<summary>最终结果（已并回当前对话）</summary>
+												<pre>{run.summary}</pre>
+											</details>
+										)}
+										{run.status === "failed" && run.summary && <span className="btw-run-hint is-error">{run.summary}</span>}
+									</div>
+								);
+							})}
+						</div>
+					)}
 					<div className={`reference-composer ${isWorking ? "is-live-steer" : ""}`}>
 					{quotedText && (
 						<div className="reference-quote-bar" role="region" aria-label="引用内容">
@@ -3584,7 +3712,9 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 									if (isSend) {
 										event.preventDefault();
 										if (isWorking && (draft.trim() || attachments.length > 0 || documents.length > 0 || referencedSessions.length > 0)) {
-											if (event.shiftKey) {
+											if (event.altKey) {
+												void submitStopAndSend().catch(() => undefined);
+											} else if (event.shiftKey) {
 												void submitFollowUp().catch(() => undefined);
 											} else {
 												void submitSteer().catch(() => undefined);
@@ -3853,6 +3983,16 @@ onClick={() => onNavigate(view === "activity" && activeView === "git" ? "activit
 											>
 												<Clock3 size={11} />
 												<span>排队</span>
+											</button>
+											<button
+												type="button"
+												className="today-os-agent-action-pill"
+												style={{ cursor: "pointer", color: "var(--danger)", borderColor: "color-mix(in srgb, var(--danger) 35%, transparent)" }}
+												title="停止当前回合，并把这条消息作为新回合发送"
+												onClick={() => void submitStopAndSend()}
+											>
+												<Square size={11} />
+												<span>停止并发送</span>
 											</button>
 										</>
 									) : null}

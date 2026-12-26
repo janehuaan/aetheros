@@ -14,7 +14,6 @@ import {
 	Send,
 	Terminal,
 } from "../components/icons";
-import { nextStreamingTextOffset } from "./smooth-stream";
 import { parseFileLink, useFilePreview, type ParsedFileLink } from "./file-links";
 import { highlightCodeLine } from "./code-highlight";
 import { isSafeInlineMathBody, latexToMathML } from "./math-render";
@@ -606,7 +605,7 @@ export const MarkdownText = memo(function MarkdownText({
 	streaming?: boolean;
 }) {
 	const safeText = typeof text === "string" ? text : "";
-	const displayedText = useSmoothText(safeText, streaming);
+	const displayedText = useRevealedText(safeText);
 	const blocks = useMemo(() => splitBlocks(displayedText), [displayedText]);
 	const isActivelyRevealing = streaming || displayedText.length < safeText.length;
 	return (
@@ -616,63 +615,48 @@ export const MarkdownText = memo(function MarkdownText({
 	);
 });
 
-function useSmoothText(text: string, streaming: boolean): string {
-	const [displayedText, setDisplayedText] = useState(streaming ? "" : text);
-	const displayedTextRef = useRef(displayedText);
-	const targetTextRef = useRef(text);
-	const wasStreaming = useRef(streaming);
+/**
+ * Render the text exactly as it arrived, coalescing only within a frame.
+ *
+ * This used to animate the reveal on every animation frame and cap it at a few hundred characters
+ * per second, so text lagged behind the model and reflowed the paragraph twice per frame on a
+ * 120Hz display. The result read as a typewriter, and the constant height changes shook the
+ * thread. Now a chunk is painted as soon as it is handed over; only chunks that land in the same
+ * frame are merged, which changes nothing on screen but avoids a reflow per chunk.
+ */
+function useRevealedText(text: string): string {
+	const [displayed, setDisplayed] = useState(text);
+	const pendingRef = useRef<string | null>(null);
 	const frameRef = useRef<number | undefined>(undefined);
-	const lastFrameTimeRef = useRef(0);
-	const tickRef = useRef<(timestamp: number) => void>(() => undefined);
-
-	tickRef.current = (timestamp) => {
-		const current = displayedTextRef.current;
-		const target = targetTextRef.current;
-		if (current === target) { frameRef.current = undefined; return; }
-		// Lock directly to native display VSync (60/120Hz) with no artificial 24ms judder throttle.
-		const elapsedMs = lastFrameTimeRef.current > 0 ? timestamp - lastFrameTimeRef.current : 16;
-		const nextText = target.startsWith(current)
-			? target.slice(0, nextStreamingTextOffset(current.length, target, elapsedMs))
-			: target;
-		displayedTextRef.current = nextText;
-		lastFrameTimeRef.current = timestamp;
-		setDisplayedText(nextText);
-		frameRef.current = nextText === target ? undefined : requestAnimationFrame(tickRef.current);
-	};
 
 	useEffect(() => {
-		targetTextRef.current = text;
-		const reveal = streaming || wasStreaming.current || frameRef.current !== undefined;
-		wasStreaming.current = streaming;
-		if (!reveal || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches || !text.startsWith(displayedTextRef.current)) {
+		// Reduced motion and hidden windows both mean "no animation budget to spend",
+		// and both want the final text immediately.
+		const immediate = typeof document !== "undefined" && document.hidden
+			|| (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+		if (immediate) {
 			if (frameRef.current !== undefined) cancelAnimationFrame(frameRef.current);
 			frameRef.current = undefined;
-			displayedTextRef.current = text;
-			setDisplayedText(text);
+			pendingRef.current = null;
+			setDisplayed(text);
 			return;
 		}
-		if (displayedTextRef.current !== text && frameRef.current === undefined) {
-			lastFrameTimeRef.current = performance.now();
-			frameRef.current = requestAnimationFrame(tickRef.current);
-		}
-	}, [text, streaming]);
+		pendingRef.current = text;
+		if (frameRef.current !== undefined) return;
+		frameRef.current = requestAnimationFrame(() => {
+			frameRef.current = undefined;
+			const next = pendingRef.current;
+			pendingRef.current = null;
+			if (next !== null) setDisplayed(next);
+		});
+	}, [text]);
 
 	useEffect(() => () => {
 		if (frameRef.current !== undefined) cancelAnimationFrame(frameRef.current);
 		frameRef.current = undefined;
 	}, []);
-	useEffect(() => {
-		const onVisibilityChange = () => {
-			if (!document.hidden) return;
-			if (frameRef.current !== undefined) cancelAnimationFrame(frameRef.current);
-			frameRef.current = undefined;
-			displayedTextRef.current = targetTextRef.current;
-			setDisplayedText(targetTextRef.current);
-		};
-		document.addEventListener("visibilitychange", onVisibilityChange);
-		return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-	}, []);
-	return displayedText;
+
+	return displayed;
 }
 
 type Block =

@@ -4,7 +4,7 @@ export type InstanceStatus = "starting" | "online" | "stopping" | "stopped" | "e
 export type AgentMode = "work" | "code" | "personal";
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-export type TaskSchedule = { kind: "once"; runAt: string; action?: "notify" } | { kind: "cron"; expression: string; timezone?: string; action?: "notify" };
+export type TaskSchedule = { kind: "once"; runAt: string; timezone?: string; action?: "notify" | "command"; command?: string } | { kind: "cron"; expression: string; timezone?: string; action?: "notify" | "command"; command?: string };
 
 export interface TaskStepDefinition {
 	id: string;
@@ -258,6 +258,8 @@ export interface ConversationState {
 	thinkingLevel: ThinkingLevel;
 	isStreaming: boolean;
 	isDispatching?: boolean | null;
+	/** The daemon is rewriting history right now; snapshots taken during this window are incomplete. */
+	/** The daemon is rewriting history right now; snapshots taken during this window are incomplete. */
 	isCompacting: boolean;
 	sessionId: string;
 	sessionName?: string;
@@ -449,6 +451,31 @@ export interface McpServerProbeResult {
 	tools: Array<{ name: string; description: string }>;
 	latencyMs: number;
 	error?: string;
+}
+
+export interface McpConnectorAuditServer {
+	name: string;
+	enabled: boolean;
+	exposure?: "direct" | "deferred";
+	transport: string;
+	status: McpServerSummary["status"];
+	toolCount: number;
+	toolNames: string[];
+	latencyMs: number;
+	probe?: { tool: string; ok: boolean; ms: number; error?: string };
+	error?: string;
+}
+
+export interface McpConnectorAudit {
+	auditAt: string;
+	cwd: string;
+	pool: {
+		poolSize: number;
+		entries: Array<{ key: string; warm: boolean; activeLeases: number; toolCount: number; broken: boolean; hasIdleTimer: boolean }>;
+		cooldowns: Array<{ key: string; error: string; retryAt: number }>;
+	};
+	servers: McpConnectorAuditServer[];
+	summary: { total: number; connected: number; failed: number; warmFromPool: number };
 }
 
 export interface SkillContentDetail {

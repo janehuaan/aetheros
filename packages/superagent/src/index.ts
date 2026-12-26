@@ -2,8 +2,8 @@ export { assertWorkTicketTransition, WorkAssignmentStateSchema, WorkTicketAdmiss
 export type { WorkTicketContract, WorkTicketState, WorkerProfileId, WorkerRouteDecision, WorkerRunSnapshot } from "./contracts.js";
 export { configureWorkerProfileIdentity, getWorkerProfile, listWorkerProfiles, resolveWorkerIterationLimit } from "./worker-profiles.js";
 export type { WorkerProfile } from "./worker-profiles.js";
-export type { SuperagentAdmissionContext, SuperagentInputRecord, SuperagentQueuedTicket, SuperagentRepositoryPort } from "./repository-port.js";
-export { acknowledgeSuperagentNotification, listSuperagentEvaluations, listSuperagentNotifications, listSuperagentTickets, listSuperagentWorkerRuns, loadSuperagentWorkerRun, reviewSuperagentEvaluation, saveSuperagentWorkerRun, writeSuperagentWorkerRun, updateWorkTicket } from "./sqlite-repository.js";
+export type { SuperagentAdmissionContext, SuperagentInferredCandidate, SuperagentInputRecord, SuperagentQueuedTicket, SuperagentRepositoryPort } from "./repository-port.js";
+export { acknowledgeSuperagentNotification, admitSuperagentCandidate, listSuperagentEvaluations, listSuperagentNotifications, listSuperagentTickets, listSuperagentWorkerRuns, loadSuperagentWorkerRun, promoteSuperagentCandidate, reviewSuperagentEvaluation, saveSuperagentWorkerRun, writeSuperagentWorkerRun, updateWorkTicket } from "./sqlite-repository.js";
 export { createSuperagentApplication } from "./application.js";
 export type { SuperagentApplicationPorts, SuperagentWorkerSnapshot } from "./application.js";
 

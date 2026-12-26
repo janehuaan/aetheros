@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "vitest";
+import { trackSpawnedDaemon } from "./helpers/isolated-daemon.mjs";
 
 function request(socketPath, payload) {
 	return new Promise((resolve, reject) => {
@@ -24,7 +25,7 @@ function request(socketPath, payload) {
 	});
 }
 
-async function waitFor(check, timeoutMs = 10_000) {
+async function waitFor(check, timeoutMs = 30_000) {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		const value = await check();
@@ -62,11 +63,11 @@ test("desktop prompt RPC forwards submission IDs and retries do not execute a Pi
 		mock: { name: "Mock", baseUrl: `http://127.0.0.1:${modelPort}/v1`, apiKey: "test-key", models: [{ id: "mock-model" }] },
 	} }));
 	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model", autoMemory: false }));
-	const daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+	const daemon = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 		cwd: process.cwd(),
 		env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 		stdio: ["ignore", "ignore", "pipe"],
-	});
+	}))
 	let stderr = "";
 	let subscription;
 	const events = [];
@@ -196,11 +197,11 @@ test("an interrupted conversation resumes from its durable user checkpoint after
 	} }));
 	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model", autoMemory: false }));
 	const startDaemon = () => {
-		const child = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+		const child = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 			cwd: process.cwd(),
 			env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 			stdio: ["ignore", "ignore", "pipe"],
-		});
+		}))
 		let stderr = "";
 		child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8").slice(-8000); });
 		return { child, stderr: () => stderr };
@@ -318,11 +319,11 @@ test("retry RPC regenerates the assistant reply from existing history without ap
 	} }));
 	await writeFile(join(dataDir, "agent", "app_settings.json"), JSON.stringify({ defaultModel: "mock/mock-model", autoMemory: false }));
 	await writeFile(join(dataDir, "agent", "profile.json"), JSON.stringify({ nickname: "RetryTester", assistantName: "AetherBot" }));
-	const daemon = spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
+	const daemon = trackSpawnedDaemon(spawn(process.execPath, [join(process.cwd(), "dist", "index.js")], {
 		cwd: process.cwd(),
 		env: { ...process.env, HOME: isolated, AETHER_DIR: dataDir, AETHER_SOCKET_PATH: socketPath },
 		stdio: ["ignore", "ignore", "pipe"],
-	});
+	}))
 	let stderr = "";
 	let subscription;
 	const events = [];

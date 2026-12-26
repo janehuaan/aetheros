@@ -1,12 +1,17 @@
-import { randomUUID } from "node:crypto";
-import { appendFile, copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { chmod, copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { assertNodeWritesEnabled, dataDir } from "./paths.js";
+import { appendJournalMetadata } from "./journal.js";
 import { loadAetherPiModelConfig } from "./agent/model-config.js";
 
 type JsonObject = Record<string, unknown>;
 const object = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 const agentDir = () => join(dataDir, "agent");
+/** Provider keys live here, so an existing directory must also be tightened, not just newly created ones. */
+const ensureAgentDir = async (): Promise<void> => {
+	await mkdir(agentDir(), { recursive: true, mode: 0o700 });
+	await chmod(agentDir(), 0o700).catch(() => undefined);
+};
 const readFileObject = async (name: string): Promise<JsonObject> => {
 	try { return object(JSON.parse(await readFile(join(agentDir(), name), "utf8"))); }
 	catch (error) {
@@ -16,7 +21,7 @@ const readFileObject = async (name: string): Promise<JsonObject> => {
 };
 const writeFileObject = async (name: string, value: JsonObject): Promise<void> => {
 	assertNodeWritesEnabled();
-	await mkdir(agentDir(), { recursive: true, mode: 0o700 });
+	await ensureAgentDir();
 	await writeFile(join(agentDir(), name), `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
 };
 
@@ -30,27 +35,15 @@ async function readSettings(): Promise<JsonObject> {
 
 async function writeSettings(settings: JsonObject): Promise<void> {
 	assertNodeWritesEnabled();
-	await mkdir(agentDir(), { recursive: true, mode: 0o700 });
+	await ensureAgentDir();
 	await writeFile(join(agentDir(), "settings.json"), `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 async function appendJournalEvent(sessionId: string, entry: JsonObject): Promise<void> {
 	if (!/^[A-Za-z0-9._-]{1,128}$/.test(sessionId)) throw new Error("invalid session id");
-	assertNodeWritesEnabled();
-	const sessionsDir = join(dataDir, "sessions");
-	let path = join(sessionsDir, `${sessionId}.jsonl`);
-	try { await readFile(path); }
-	catch {
-		const legacyRoot = join(dataDir, "agent", "sessions");
-		for (const provider of await readdir(legacyRoot).catch(() => [])) {
-			const directory = join(legacyRoot, provider);
-			const files = await readdir(directory).catch(() => []);
-			const existing = files.find((name) => name.endsWith(".jsonl") && name.includes(sessionId));
-			if (existing) { path = join(directory, existing); break; }
-		}
-	}
-	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-	await appendFile(path, `${JSON.stringify({ ...entry, id: randomUUID(), timestamp: new Date().toISOString() })}\n`, { encoding: "utf8", mode: 0o600 });
+	// Model and thinking changes describe the session, not the conversation: they must stay on the
+	// active branch so the messages after them keep their history instead of starting a new root.
+	await appendJournalMetadata(sessionId, entry);
 }
 
 export type ConversationModelState = {
@@ -154,7 +147,7 @@ export async function saveUserProfile(patch: JsonObject): Promise<JsonObject> {
 		if (value === null) delete merged[key];
 		else merged[key] = value;
 	}
-	await mkdir(agentDir(), { recursive: true, mode: 0o700 });
+	await ensureAgentDir();
 	try { await copyFile(path, join(agentDir(), "profile.json.bak")); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}

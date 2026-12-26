@@ -478,6 +478,12 @@
 	color: var(--text-tertiary, #94a3b8);
 }
 
+/* A wait for the provider is not a failure, but it deserves to be visible. */
+.agent-runtime-waiting {
+	color: var(--accent, #6366f1);
+	font-variant-numeric: tabular-nums;
+}
+
 /* ── Clean Minimalist Turn Progress Status Pill ── */
 .agent-avatar {
 	width: 30px;
@@ -3121,6 +3127,11 @@
 	overscroll-behavior: contain;
 	scrollbar-gutter: stable;
 	scroll-behavior: auto;
+	/* The viewport is pinned by `useChatScroll`, one write per frame. The browser's own scroll
+	   anchoring would also try to keep the visually-last element still while content grows a
+	   token at a time, so the two fight: the offset lands somewhere between both intents and the
+	   thread appears to shake. Exactly one owner. */
+	overflow-anchor: none;
 }
 .reference-chat-view {
 	width: var(--chat-content-width, min(768px, 100%));
@@ -3311,10 +3322,11 @@
 	width: 100%;
 	contain: layout style;
 }
-.reference-message-row:not(:last-child) {
-	content-visibility: auto;
-	contain-intrinsic-size: auto 96px;
-}
+/* No `content-visibility: auto` here. Skipping layout for off-screen rows is a big win on a long
+   thread, but each row that scrolls out of the skip window is re-measured and jumps from its
+   `contain-intrinsic-size` placeholder (96px) to its real height. While streaming, that happens
+   right at the bottom edge, so the content height changes repeatedly per second and the pinned
+   viewport visibly shakes. A stable height is worth more than skipping paint on a few rows. */
 .md-stream-caret {
 	display: inline-block;
 	width: 2px;
